@@ -87,3 +87,19 @@ def test_quat_to_mat_round_trip():
     for _ in range(200):
         rotation = random_rotation(rng)
         assert quat_to_mat(mat_to_quat(rotation)) == pytest.approx(rotation, abs=1e-12)
+
+
+def test_orientation_error_from_quat_matches_orientation_error():
+    from backend.app.simulation.transform import orientation_error_from_quat
+
+    rng = np.random.default_rng(23)
+    for _ in range(200):
+        current = random_rotation(rng)
+        desired = random_rotation(rng)
+        q_desired = tuple(float(v) for v in mat_to_quat(desired))
+        np.testing.assert_allclose(
+            orientation_error_from_quat(current, q_desired),
+            orientation_error(current, desired),
+            atol=1e-14,
+        )
+

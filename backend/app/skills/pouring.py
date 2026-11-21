@@ -5,13 +5,17 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 
+def _sim_time(env) -> float:
+    return float(env.sim_time) if hasattr(env, "sim_time") else float(env.frame().sim_time)
+
+
 def move_held_vessel(runner, arm, obj, target, origin, rotation, phase, duration=.40, *, transport=False, path=None):
     """Move the physically pinched vessel; also used to verify upright A-to-B transport."""
     from backend.app.skills.robot_skills import SkillError
     from backend.app.simulation.genesis_backend.wine import BOTTLE_MOUTH, vessel_clearance
 
     env, control = runner.env, runner.controller
-    started = env.frame().sim_time
+    started = _sim_time(env)
     runner._require_hold(arm, obj)
     p, r = env.object_pose(obj)
     ee, er = env.ee_pose(arm)
@@ -65,7 +69,7 @@ def move_held_vessel(runner, arm, obj, target, origin, rotation, phase, duration
         runner._require_hold(arm, obj)
     bp, br = env.object_pose(obj)
     gp, gr = env.object_pose(target)
-    finished = env.frame().sim_time
+    finished = _sim_time(env)
     measured = {"phase": phase, "sim_time": finished,
                 "motion_sim_duration": finished - started,
                 "mouth_corrections": corrections,
@@ -104,7 +108,7 @@ def _pour_wine(runner, arm: str, obj: str, target: str, volume_ml: float, contex
         raise SkillError("INSUFFICIENT_LIQUID", "The bottle does not contain the requested amount plus flow margin")
     initial_grip = env.object_contacts(obj, arm)
     original_rotation = env.object_pose(obj)[1]
-    trace = [{"phase": "held", "sim_time": env.frame().sim_time, **initial}]
+    trace = [{"phase": "held", "sim_time": _sim_time(env), **initial}]
     context.update(initial_liquid=initial, fluid_trace=trace)
     glass_rim = env.zone_position(target)
     direction = 1. if arm == "left" else -1.
@@ -144,11 +148,11 @@ def _pour_wine(runner, arm: str, obj: str, target: str, volume_ml: float, contex
     front = np.array([glass_rim[0], current[1], max(current[2], 1.12)])
     move_bottle(front, original_rotation, "clear_table", 1.2, transport=True)
     baseline = initial["glass_ml"]
-    previous_flow = [env.frame().sim_time, initial["bottle_ml"], 0.]
+    previous_flow = [_sim_time(env), initial["bottle_ml"], 0.]
     def arriving_volume(measured):
         return measured["glass_ml"] - baseline + measured["in_flight_ml"]
     def enough_with_closing_flow(measured):
-        now = env.frame().sim_time
+        now = _sim_time(env)
         elapsed = now - previous_flow[0]
         if elapsed > 1e-6:
             previous_flow[2] = max(0., (previous_flow[1] - measured["bottle_ml"]) / elapsed)

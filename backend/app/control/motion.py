@@ -343,8 +343,7 @@ class OpenArmV2Controller:
                     if on_sample is not None and index % max(command_steps, round(.02 / self.timestep)) == 0:
                         on_sample()
                     if watcher is not None and index % watch_every == 0:
-                        departure = watcher.observe(watcher.path_points, self.env.arm_qpos(side), fraction,
-                                                    self.env.arm_kinematics(side))
+                        departure = watcher.observe(watcher.path_points, self.env.arm_qpos(side), fraction, kin)
                         if departure is not None:
                             self.env.set_arm(side, self.env.arm_qpos(side))
                             # Record it before returning: a stopped leg is exactly the leg whose numbers matter,
@@ -416,13 +415,15 @@ class OpenArmV2Controller:
     def wait_gripper(self, side: str, closed: bool, seconds: float = 0.45) -> MotionResult:
         self.set_gripper(side, closed)
         budget = max(1, int(seconds / self.timestep))
-        if self.motion_speed == 1.:
-            self.env.step(budget)
-            return MotionResult(True)
         # Closure speed is produced by the official finger motors. Finish once
         # their measured response settles, rather than always idling for 650ms.
+        try:
+            previous = self.env.gripper_position(side)
+            open_target = self.env.gripper_target(side, False)
+        except (AttributeError, NotImplementedError):
+            self.env.step(budget)
+            return MotionResult(True)
         quantum = max(1, int(round(.01 / self.timestep)))
-        previous = self.env.gripper_position(side)
         stable_steps = elapsed = 0
         completed = False
         try:
@@ -433,7 +434,7 @@ class OpenArmV2Controller:
                 self.env.step(count)
                 elapsed += count
                 measured = self.env.gripper_position(side)
-                near_goal = closed or abs(measured - self.env.gripper_target(side, False)) < .03
+                near_goal = closed or abs(measured - open_target) < .03
                 stable_steps = stable_steps + count if near_goal and abs(measured - previous) < .005 else 0
                 previous = measured
                 if elapsed * self.timestep >= (.18 if closed else .04) and stable_steps * self.timestep >= .03:

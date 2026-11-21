@@ -78,11 +78,27 @@ def main() -> None:
         os.environ['GENESIS_SHOW_VIEWER'] = '0'
     else:
         os.environ.setdefault('GENESIS_SHOW_VIEWER', '1')
+    if os.environ.get('GENESIS_SHOW_VIEWER', '1') != '0' and os.environ.get('OPENARM_GL_ERROR_CHECKING', '0') == '0':
+        try:
+            # Keep OpenGL.error._ErrorChecker intact so OpenGL.EGL still initializes for
+            # offscreen cameras without AttributeError, while clearing GL's checker before
+            # OpenGL.GL imports so GL calls attach no glGetError errcheck wrapper.
+            import OpenGL
+            import OpenGL.error  # noqa: F401
+            from OpenGL.raw.GL import _errors as gl_errors
+            gl_errors._error_checker = None
+            OpenGL.ERROR_CHECKING = False
+        except Exception:
+            pass
     robot_id = get_profile(args.robot or selected_robot())['id']
     _install_thread_dump()
     print(f'Building {robot_id} on Genesis...', flush=True)
     initial_scene = args.scene or os.environ.get('OPENARM_SCENE') or 'cubes'
-    env = create_backend(initial_scene if robot_id == 'openarm_v2' else 'cubes', robot_id=robot_id)
+    env = create_backend(
+        initial_scene if robot_id == 'openarm_v2' else 'cubes',
+        robot_id=robot_id,
+        host_all_scenes=(robot_id == 'openarm_v2'),
+    )
     env.step(200)
     # Ask the body itself whether it answers everything the skills will drive it with, and leave the answer
     # where a person or a port can read it. A real arm's backend is validated the same way.
@@ -137,14 +153,16 @@ def main() -> None:
         except httpx.TransportError:
             pass
 
-    def should_stop():
+    def should_stop(refresh_viewer: bool = True):
         nonlocal last_control, stop_cache, last_viewer_refresh
         # Private IK/collision searches can run without advancing physics.
         # Pump the native window on the same main thread while they work.
-        if time.monotonic()-last_viewer_refresh>.05:
+        now = time.monotonic()
+        if refresh_viewer and now - last_viewer_refresh > .016:
             env.refresh_viewer()
-            last_viewer_refresh=time.monotonic()
-        if active_id and time.monotonic() - last_control > .25:
+            last_viewer_refresh = now
+        stream_frame()
+        if active_id and now - last_control > .25:
             publish()
             try:
                 stop_cache = client.get(f'/api/genesis/control/{active_id}', timeout=.5).json().get('stop', False)
@@ -153,25 +171,69 @@ def main() -> None:
                 pass
         return stop_cache
 
-    # A live view for the browser: the native window needs a GPU backend this host does not provide, and an
-    # offscreen frame costs 0.19 s (measured 2026-11-10), so one frame a second is cheap and enough to see what
-    # the cell is doing.
-    stream_view = os.environ.get('OPENARM_STREAM_VIEW', '1') != '0'
+    # A live view for the browser: when the native desktop viewer is open, offscreen
+    # FBO streaming steals the viewer's render lock and blocks on glReadPixels, so it
+    # defaults to off unless OPENARM_STREAM_VIEW=1 is explicitly set.
+    default_stream_view = '0' if os.environ.get('GENESIS_SHOW_VIEWER', '1') != '0' else '1'
+    stream_view = os.environ.get('OPENARM_STREAM_VIEW', default_stream_view) != '0'
+    stream_fps = max(1.0, float(os.environ.get('OPENARM_STREAM_FPS', '15')))
+    stream_interval = 1.0 / stream_fps
 
+    import io as _io
+    import threading
+    from PIL import Image
+
+    class _FrameStreamer:
+        def __init__(self, url: str):
+            self._url = url
+            self._cond = threading.Condition()
+            self._pending: np.ndarray | None = None
+            self._closed = False
+            self._thread = threading.Thread(target=self._run, name='frame-streamer', daemon=True)
+            self._thread.start()
+
+        def submit(self, image: np.ndarray) -> None:
+            snapshot = np.array(image, dtype=np.uint8, copy=True)
+            with self._cond:
+                self._pending = snapshot
+                self._cond.notify()
+
+        def _run(self) -> None:
+            upload_client = httpx.Client(timeout=2.0)
+            try:
+                while True:
+                    with self._cond:
+                        while self._pending is None and not self._closed:
+                            self._cond.wait()
+                        if self._closed:
+                            return
+                        image = self._pending
+                        self._pending = None
+                    try:
+                        buffer = _io.BytesIO()
+                        Image.fromarray(image).save(buffer, format='JPEG', quality=75)
+                        upload_client.post(self._url, content=buffer.getvalue())
+                    except Exception:
+                        pass
+            finally:
+                upload_client.close()
+
+    frame_streamer = _FrameStreamer(f'{args.backend_url}/api/genesis/frame') if stream_view else None
     last_frame = 0.0
 
-    def stream_frame():
-        if not stream_view:
+    def stream_frame(force: bool = False):
+        nonlocal last_frame
+        if not stream_view or frame_streamer is None:
             return
+        now = time.monotonic()
+        if not force and now - last_frame < stream_interval:
+            return
+        last_frame = now
         try:
             image = env.render(720, 480)
             if image is None:
                 return
-            import io as _io
-            from PIL import Image
-            buffer = _io.BytesIO()
-            Image.fromarray(np.asarray(image).astype('uint8')).save(buffer, format='JPEG', quality=80)
-            httpx.post(f'{args.backend_url}/api/genesis/frame', content=buffer.getvalue(), timeout=2.)
+            frame_streamer.submit(image)
         except Exception:
             # A view that cannot be rendered must never disturb the run.
             pass
@@ -180,11 +242,14 @@ def main() -> None:
         status = payload.pop('status', 'VERIFYING' if event == 'verifying' else 'EXECUTING')
         publish(event, force=True, status=status, **payload)
         env.refresh_viewer()
+        stream_frame(force=True)
 
     def observe_step():
         # SPH can make a 0.4s simulated gripper wait take many wall-clock seconds.
         # Keep the lease/control responsive even inside env.step(large_count).
-        if active_id and should_stop():
+        # scene.step() already updates the visualizer, so avoid a redundant refresh_viewer().
+        should_stop(refresh_viewer=False)
+        if active_id and stop_cache:
             raise InterruptedError('Task stopped between physics steps')
 
     env.step_observer = observe_step
@@ -194,35 +259,48 @@ def main() -> None:
     #: current scene cannot host it (the objects it needs are missing).
     explicit_scene = None
 
-    def prepare_scene(profile):
-        nonlocal env, executor, last_publish
-        if profile == env.scene_profile:
+    def prepare_scene(profile, *, user_selected: bool = False):
+        nonlocal env, executor, last_publish, scene_has_tasks
+        if profile == env.scene_profile and not user_selected:
             return
         state = executor.world_state()
         if any(state['robot'][side + '_arm']['held_object'] for side in ('left', 'right')):
             raise PlannerProviderError('SCENE_BUSY', 'Place the held object or reset before changing the scene')
-        if scene_has_tasks:
+        can_in_place = getattr(env, 'supports_scene_switch', lambda _: False)(profile)
+        if can_in_place:
+            publish('scene_preparing', force=True, status='PREPARING_SCENE', detail='Switching to ' + profile + ' scene')
+            env.switch_scene(profile)
+            executor.reset_context()
+            scene_has_tasks = False
+            env.step(20)
+            stream_frame(force=True)
+            last_publish = 0.
+            publish('scene_ready', force=True, status='EXECUTING' if user_selected else 'PLANNING', detail=None)
+            return
+        if scene_has_tasks and not user_selected:
             raise PlannerProviderError('SCENE_CHANGE_REQUIRED',
                 '現在の作業結果を維持しています。新しい指示のためにシーンを作り直しません。別のシーンは起動時に --scene で選択してください。')
         publish('scene_preparing', force=True, status='PREPARING_SCENE', detail='Preparing ' + profile + ' scene')
         client.post('/api/genesis/register', json={'viewer_id': viewer_id, 'provider': planner.configured_provider}).raise_for_status()
         env.close()
         try:
-            env = create_backend(profile)
+            env = create_backend(profile, host_all_scenes=True)
         except Exception:
             import genesis as gs
             gs.destroy()
-            env = create_backend('cubes')
+            env = create_backend('cubes', host_all_scenes=True)
             env.step_observer = observe_step
             executor = make_executor(env)
             publish(force=True)
             raise
         executor = make_executor(env)
+        scene_has_tasks = False
         env.step_observer = observe_step
         env.planning_pulse=should_stop
         env.step(200)
+        stream_frame(force=True)
         last_publish = 0.
-        publish('scene_ready', force=True, status='PLANNING', detail=None)
+        publish('scene_ready', force=True, status='EXECUTING' if user_selected else 'PLANNING', detail=None)
 
     def prepare_robot(robot_id):
         nonlocal env, executor, last_publish, scene_has_tasks
@@ -239,11 +317,11 @@ def main() -> None:
         previous_scene = env.scene_profile
         env.close()
         try:
-            env = create_backend('cubes', robot_id=robot_id)
+            env = create_backend('cubes', robot_id=robot_id, host_all_scenes=(robot_id == 'openarm_v2'))
         except Exception:
             import genesis as gs
             gs.destroy()
-            env = create_backend(previous_scene, robot_id=current_id)
+            env = create_backend(previous_scene, robot_id=current_id, host_all_scenes=(current_id == 'openarm_v2'))
             executor = make_executor(env)
             env.step_observer = observe_step
             publish(force=True)
@@ -253,6 +331,7 @@ def main() -> None:
         env.step_observer = observe_step
         env.planning_pulse=should_stop
         env.step(200)
+        stream_frame(force=True)
         remember_selection(robot_id)
         last_publish = 0.
         publish('robot_ready', force=True, status='EXECUTING', detail=None)
@@ -260,6 +339,7 @@ def main() -> None:
     print(f'Ready: {planner.configured_provider}; arm motion {executor.controller.motion_speed:g}x; '
           f'target pacing {env.simulation_speed:g}x '
           f'(limited by computation). Open {args.backend_url}/simple', flush=True)
+    stream_frame(force=True)
     with ThreadPoolExecutor(max_workers=1) as planning_pool:
         def language_call(fn, *arguments):
             # The provider works off an immutable snapshot in a worker. Every
@@ -284,11 +364,17 @@ def main() -> None:
                 time.sleep(.1)
                 continue
             if not command.get('action'):
-                env.step(5)
-                time.sleep(.04)
-                if time.monotonic() - last_frame > 1.0:
-                    last_frame = time.monotonic()
+                if getattr(env, '_active_wine', False):
+                    now_idle = time.monotonic()
+                    if now_idle - getattr(env, '_last_idle_wine_step', 0.0) >= .25:
+                        env.step(1)
+                        stream_frame()
+                        env._last_idle_wine_step = now_idle
+                    time.sleep(.05)
+                else:
+                    env.step(2)
                     stream_frame()
+                    time.sleep(.016)
                 continue
             active_id = command['task_id']
             stop_cache, last_control = False, 0.0
@@ -368,7 +454,7 @@ def main() -> None:
                         'goal_type': 'pinch_diagnostic', 'observer': command.get('observer') is not False,
                         'rows': rows}, final_world_state=build_world_state(env))
                 elif command['action'] == 'select_scene':
-                    prepare_scene(command['scene'])
+                    prepare_scene(command['scene'], user_selected=True)
                     explicit_scene = command['scene']
                     body.update(success=True, verification={'success': True, 'goal_type': 'scene_selection',
                                                             'scene': env.scene_profile},

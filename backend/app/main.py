@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -11,7 +12,7 @@ import os
 
 from fastapi import FastAPI, HTTPException, Request, Response, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from backend.app.memory.graph_memory import MemoryStore
@@ -35,8 +36,17 @@ async def lifespan(app: FastAPI):
     app.state.executions = []
     app.state.world_state = None
     app.state.viewer = {}
+    app.state.view_frame_seq = 0
+    app.state.view_frame_closing = False
+    app.state.view_frame_cond = asyncio.Condition()
     genesis_command_queue.clear()
     yield
+    app.state.view_frame_closing = True
+    cond = getattr(app.state, 'view_frame_cond', None)
+    if cond is not None:
+        async with cond:
+            cond.notify_all()
+    app.state.view_frame_cond = None
     app.state.memory.close()
 
 
@@ -138,6 +148,14 @@ def catalog_vocabulary():
 app.state.view_frame = None
 
 
+def _frame_condition() -> asyncio.Condition:
+    cond = getattr(app.state, 'view_frame_cond', None)
+    if cond is None:
+        cond = asyncio.Condition()
+        app.state.view_frame_cond = cond
+    return cond
+
+
 @app.get('/api/view.jpg')
 def live_view():
     """The latest frame the owner rendered, or 204 until it has one.
@@ -153,6 +171,52 @@ def live_view():
                     headers={'Cache-Control': 'no-store', 'X-Frame-Time': f"{frame['time']:.3f}"})
 
 
+@app.get('/api/stream.mjpg')
+async def live_stream(request: Request, max_frames: int | None = Query(default=None, ge=1)):
+    """Push rendered JPEG frames continuously as multipart MJPEG."""
+    cond = _frame_condition()
+
+    async def generate():
+        last_seq = -1
+        sent = 0
+        while not getattr(app.state, 'view_frame_closing', False):
+            if await request.is_disconnected():
+                break
+            async with cond:
+                if getattr(app.state, 'view_frame_closing', False):
+                    break
+                frame = app.state.view_frame
+                seq = getattr(app.state, 'view_frame_seq', 0)
+                if frame is None or seq == last_seq:
+                    try:
+                        await asyncio.wait_for(cond.wait(), timeout=2.0)
+                    except asyncio.TimeoutError:
+                        continue
+                    if getattr(app.state, 'view_frame_closing', False):
+                        break
+                    frame = app.state.view_frame
+                    seq = getattr(app.state, 'view_frame_seq', 0)
+                    if frame is None or seq == last_seq:
+                        continue
+                last_seq = seq
+                jpeg = frame['jpeg']
+            header = (
+                b'--frame\r\n'
+                b'Content-Type: image/jpeg\r\n'
+                + f'Content-Length: {len(jpeg)}\r\n\r\n'.encode('ascii')
+            )
+            yield header + jpeg + b'\r\n'
+            sent += 1
+            if max_frames is not None and sent >= max_frames:
+                break
+
+    return StreamingResponse(
+        generate(),
+        media_type='multipart/x-mixed-replace; boundary=frame',
+        headers={'Cache-Control': 'no-store'},
+    )
+
+
 @app.post('/api/genesis/frame')
 async def genesis_frame(request: Request):
     """Accept one rendered frame from the simulation owner."""
@@ -160,6 +224,10 @@ async def genesis_frame(request: Request):
     if not payload:
         raise HTTPException(400, 'empty frame')
     app.state.view_frame = {'jpeg': bytes(payload), 'time': time.time()}
+    app.state.view_frame_seq = getattr(app.state, 'view_frame_seq', 0) + 1
+    cond = _frame_condition()
+    async with cond:
+        cond.notify_all()
     return {'status': 'ok', 'bytes': len(payload)}
 
 

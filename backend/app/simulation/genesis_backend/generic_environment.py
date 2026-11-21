@@ -685,6 +685,14 @@ class GenericURDFEnvironment(SimulationBackend):
     def apply_gravity_compensation(self, side):
         pass  # Genesis's native per-link gravity compensation is enabled on the robot only.
 
+    @property
+    def sim_time(self) -> float:
+        return float(self._sim_step * self._dt)
+
+    @property
+    def object_names(self) -> tuple[str, ...]:
+        return tuple(self._objects)
+
     def frame(self):
         ee = {side: self.ee_pose(side)[0].tolist() if side in self._dofs else [0., 0., 0.]
               for side in ('left', 'right')}

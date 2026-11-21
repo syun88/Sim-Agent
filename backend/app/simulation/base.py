@@ -75,6 +75,11 @@ class SimulationBackend(ABC):
     def timestep(self) -> float:
         """Simulation timestep in seconds."""
 
+    @property
+    def sim_time(self) -> float:
+        """Current simulation time in seconds."""
+        return float(self.frame().sim_time)
+
     @abstractmethod
     def reset(self, randomize: bool = False, object_positions: dict[str, np.ndarray] | None = None,
               seed: int | None = None,shuffle_sides: bool = True) -> None:
@@ -97,6 +102,11 @@ class SimulationBackend(ABC):
     def frame(self) -> Frame:
         """Serialize the engine state for the planner."""
 
+    @property
+    def object_names(self) -> tuple[str, ...]:
+        """Names of active scene objects without full frame serialization."""
+        return tuple(self.frame().objects)
+
     @abstractmethod
     def render(self, width: int = 720, height: int = 480) -> np.ndarray | None:
         """Render the scene, or return None when the engine cannot render here."""
@@ -108,6 +118,15 @@ class SimulationBackend(ABC):
     def object_bounds(self, name: str) -> np.ndarray:
         """Observed world collision bounds, [minimum, maximum], in metres."""
         raise NotImplementedError
+
+    def object_footprint(self, name: str) -> np.ndarray:
+        """World XY collision projection; the default is a conservative AABB enclosure."""
+        from backend.app.skills.placement_geometry import box_footprint
+        return box_footprint(self.object_bounds(name))
+
+    def placement_region(self, name: str) -> dict:
+        """Unbounded table point goals retain their existing centre-distance contract."""
+        return {'kind': 'point', 'centre': self.zone_position(name).tolist(), 'tolerance_m': .04}
 
     @abstractmethod
     def zone_position(self, name: str) -> np.ndarray:

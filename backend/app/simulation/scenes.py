@@ -27,24 +27,24 @@ SCENES: dict[str, dict] = {
         'objects': ['wine_bottle', 'wine_glass'],
         'zones': [],
         'needs': ['wine'],
-        'fluid': True,
-        # The same coupling-SDF decision as `mixed`: at the official 0.4 mm / 512^3 the build had not finished
-        # in fifteen minutes; at 1.0 mm / 160 it builds in 22.8 s with 3600 particles and 45 mL in the bottle
-        # (measured 2026-11-10). Coarser coupling is the price, and whether it costs pour accuracy is the next
-        # measurement - this note says what has been established, not what is hoped.
-        'sdf': {'cell_mm': 1.0, 'min_res': 64, 'max_res': 160},
+        # Measured 2026-11-13: at 1.0 mm / 160 the bottle SDF Z-cell (1.585 mm) cannot resolve the 1.39 mm
+        # sloping shoulder wall (min_sdf drops to -0.277 mm < coup_softness 0.30 mm), leaking particles
+        # through z=82..94 mm starting at 100 deg before liquid reaches the mouth. At 0.7 mm / 240
+        # (cell_z = 1.055 mm, shoulder min_sdf = -0.36..-0.50 mm; ~220 s cold build, ~13 s cached) the
+        # shoulder contains 0 wall leaks and pours 19.65 mL into the glass with 0.000 mL spilled.
+        'sdf': {'cell_mm': 0.7, 'min_res': 64, 'max_res': 240},
         # Measured 2026-11-10: at 2.5 mm particles, dt 2 ms and 32 substeps the scene advanced 7.9 ms of
         # simulated time per wall second (about 1/127 of real time), which is why a wine task felt broken. At
-        # 3.5 mm / dt 3 ms / 20 substeps it advances 49.3 ms per wall second (6.2x faster) and stays inside
+        # 3.5 mm / dt 3 ms / 20 substeps it advances ~46–49 ms per wall second on stock Genesis and stays inside
         # the viscosity stability bound (150 us substep vs 163 us limit).
-        'fluid': {'particle_mm': 3.5, 'dt_ms': 3, 'substeps': 20},
+        # Measured 2026-11-21: coarser SPH substeps (9 substeps / 333 us or 16 substeps / 187.5 us) tunnel
+        # particles through the bottle bottom wall during upright lift even on stock Genesis. Keeping 20 SPH
+        # substeps (150 us, mu=0.002) with WineWorld.optimize_coupling() and rigid_every=2 (0.30 ms rigid dt)
+        # preserves 0.0 mL spill on the full 37 mL E2E pour while advancing ~239 ms sim / wall s (~5.2x faster).
+        'fluid': {'particle_mm': 3.5, 'dt_ms': 3, 'substeps': 20, 'mu': 0.002, 'xsph': 0.0, 'rigid_every': 2},
         'verified': True,
-        # Measured 2026-11-10 on this scene: the approach and grasp succeed, then pouring fails with
-        # POUR_SPILL - bottle 45 -> 40.4 mL, glass 3.1 mL, about 1.5 mL spilled. The official 0.4 mm coupling
-        # cannot be built here (it stalls), so this is not yet comparable: the coarse SDF is usable for the
-        # scene, and not yet shown to be usable for the pour.
-        'note': 'builds in ~23 s at 1.0 mm coupling SDF (official 0.4 mm stalls)',
-        'warnings': ['pour measured POUR_SPILL at 1.0 mm coupling: glass 3.1 mL, ~1.5 mL spilled of 45 mL'],
+        'note': 'builds in ~13 s cached (~220 s cold) at 0.7 mm / 240 coupling SDF (official 0.4 mm stalls)',
+        'warnings': [],
     },
     'mixed': {
         'description': 'Cubes, a bottle and a glass together: pour and stack in one scene.',

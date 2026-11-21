@@ -29,7 +29,12 @@ def prefer_gpu_from_environment() -> bool:
     return os.getenv(GPU_ENVIRONMENT_VARIABLE, "0").strip() == "1"
 
 
-def create_backend(scene_profile: str | None = None, *, robot_id: str = "openarm_v2") -> SimulationBackend:
+def create_backend(
+    scene_profile: str | None = None,
+    *,
+    robot_id: str = "openarm_v2",
+    host_all_scenes: bool = False,
+) -> SimulationBackend:
     """Create the simulation backend."""
     profile = scene_profile or os.getenv("OPENARM_SCENE", "cubes")
     gpu = prefer_gpu_from_environment()
@@ -61,8 +66,10 @@ def create_backend(scene_profile: str | None = None, *, robot_id: str = "openarm
     if profile == "wine" and GPU_ENVIRONMENT_VARIABLE not in os.environ:
         import torch
         gpu = torch.backends.mps.is_available() or torch.cuda.is_available()
+    kwargs = {"host_all_scenes": True} if host_all_scenes else {}
     return GenesisOpenArmV2Environment(
         prefer_gpu=gpu,
         show_viewer=os.getenv("GENESIS_SHOW_VIEWER", "") == "1",
         scene_profile=profile,
+        **kwargs,
     )

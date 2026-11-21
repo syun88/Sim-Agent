@@ -61,6 +61,10 @@ class ReferenceBody:
     contacts: list = field(default_factory=list)
 
     # -- read-only -------------------------------------------------------
+    @property
+    def sim_time(self) -> float:
+        return float(self.time)
+
     def frame(self):
         return ReferenceFrame(self.time, list(self.joints['left']) + list(self.joints['right']),
                               {name: value.tolist() for name, value in self.objects.items()},

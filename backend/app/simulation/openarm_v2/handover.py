@@ -8,11 +8,18 @@ load transfer and success evidence subsequently come from Genesis.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 
 import numpy as np
 
 from backend.app.simulation.openarm_v2.definition import ARM_JOINTS, FINGERTIP_MIDPOINT, GRASP_ROTATION, GRIPPER_JOINTS
 from backend.app.simulation.openarm_v2.scene import resolved_scene_xml
+
+
+@lru_cache(maxsize=4)
+def _compiled_handover_model(xml: str):
+    import mujoco
+    return mujoco.MjModel.from_xml_string(xml)
 
 
 @dataclass
@@ -55,18 +62,21 @@ def select_winner(evaluations):
     return min(solvable, key=lambda item: item['error'])
 
 
-def plan_handover_geometry(env, giver: str, obj: str, receiver_bias: float = .015, *,
-                           meeting: dict | None = None) -> HandoverGeometry:
+def plan_handover_candidates(env, giver: str, obj: str, *,
+                             receiver_biases: tuple[float, ...] | list[float] | None = None,
+                             meeting: dict | None = None,
+                             exclude_meetings=()) -> list[HandoverGeometry]:
     import mujoco
     from scipy.optimize import least_squares
-    from scipy.spatial.transform import Rotation
+
+    from backend.app.simulation.transform import orientation_error
 
     receiver = "right" if giver == "left" else "left"
     ee, rotation = env.ee_pose(giver)
     cube, cube_rotation = env.object_pose(obj)
     grasp_offset = rotation.T @ (cube - ee)
     grasp_rotation = rotation.T @ cube_rotation
-    model = mujoco.MjModel.from_xml_string(resolved_scene_xml())
+    model = _compiled_handover_model(resolved_scene_xml())
     data = mujoco.MjData(model)
     data.qpos[:] = model.key_qpos[0]
     joints = [mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, name) for side in ("left", "right") for name in ARM_JOINTS[side]]
@@ -90,29 +100,42 @@ def plan_handover_geometry(env, giver: str, obj: str, receiver_bias: float = .01
         # receiver attitude would send both hands in from the SAME side.
         # Choose the equivalent face frame with opposed approach directions;
         # this only changes the candidate grasp, never the object's pose.
-        relative = min((relative,opposite@relative),
-                       key=lambda candidate:float((grasp_rotation@candidate)[2,2]))
-    def attempt(name, desired_cube, seeds):
-        """Try one meeting point: solve the coupled pose, screen it, keep the best residual seen."""
+        relative = min((relative, opposite @ relative),
+                       key=lambda candidate: float((grasp_rotation @ candidate)[2, 2]))
+
+    biases = [float(b) for b in (receiver_biases if receiver_biases else (.015,))]
+    excluded = {str(item) for item in (exclude_meetings or ())}
+
+    s_giver = sites[giver]
+    s_rec = sites[receiver]
+    grasp_rel = grasp_rotation @ relative
+    n_q = len(indices)
+
+    def attempt(name, desired_cube, receiver_bias, seeds):
+        """Try one meeting point and receiver bias: keep the lowest-residual collision-free seed."""
+        rec_offset = np.array([0., 0., receiver_bias]) - FINGERTIP_MIDPOINT[receiver]
+
         def poses(q):
             data.qpos[indices] = q
             mujoco.mj_kinematics(model, data)
-            donor_r = data.site_xmat[sites[giver]].reshape(3, 3)
+            donor_r = data.site_xmat[s_giver].reshape(3, 3)
             obj_r = donor_r @ grasp_rotation
-            obj_p = data.site_xpos[sites[giver]] + donor_r @ grasp_offset
-            receiving_r = obj_r @ relative
-            receiving_p = (obj_p + receiving_r @ np.array([0., 0., receiver_bias])
-                           - receiving_r @ FINGERTIP_MIDPOINT[receiver])
+            obj_p = data.site_xpos[s_giver] + donor_r @ grasp_offset
+            receiving_r = donor_r @ grasp_rel
+            receiving_p = obj_p + receiving_r @ rec_offset
             return donor_r, obj_r, obj_p, receiving_r, receiving_p
 
         def residual(q):
             _, _, obj_p, receiving_r, receiving_p = poses(q)
-            return np.r_[data.site_xpos[sites[receiver]] - receiving_p,
-                         .2 * Rotation.from_matrix(
-                             receiving_r @ data.site_xmat[sites[receiver]].reshape(3, 3).T).as_rotvec(),
-                         .4 * (obj_p - desired_cube), .0005 * (q - home)]
+            out = np.empty(9 + n_q, dtype=float)
+            out[:3] = data.site_xpos[s_rec] - receiving_p
+            out[3:6] = .2 * orientation_error(data.site_xmat[s_rec].reshape(3, 3), receiving_r)
+            out[6:9] = .4 * (obj_p - desired_cube)
+            out[9:] = .0005 * (q - home)
+            return out
 
         best_error = float("inf")
+        best_result = None
         collisions = 0
         for seed in seeds:
             solved = least_squares(residual, seed, bounds=(limits[:, 0], limits[:, 1]), max_nfev=300,
@@ -135,20 +158,32 @@ def plan_handover_geometry(env, giver: str, obj: str, receiver_bias: float = .01
             if blocked:
                 collisions += 1
                 continue
-            return {'name': name, 'point': desired_cube.tolist(), 'error': error,
-                    'collision_rejections': collisions, 'solved': solved, 'obj_p': obj_p,
-                    'donor_r': donor_r}
+            if best_result is None or error < best_result['error']:
+                travel = float(np.linalg.norm(obj_p - cube))
+                best_result = {'name': name, 'point': desired_cube.tolist(), 'error': error,
+                               'receiver_bias': float(receiver_bias), 'donor_travel_m': travel,
+                               'collision_rejections': collisions, 'solved': solved,
+                               'obj_p': obj_p, 'donor_r': donor_r}
+                if error <= .0008:
+                    break
+        if best_result is not None:
+            best_result['collision_rejections'] = collisions
+            return best_result
         return {'name': name, 'point': desired_cube.tolist(),
+                'receiver_bias': float(receiver_bias),
+                'donor_travel_m': float(np.linalg.norm(desired_cube - cube)),
                 'error': None if best_error == float("inf") else best_error,
                 'collision_rejections': collisions, 'solved': None}
 
-    # Which meeting point to use is decided by trying them and keeping the one with the best coupled
-    # residual: the same measurement the geometry itself is built from. The point this cell used to hard-code
-    # is one of the candidates, so it can still win - but only against the alternatives, not by default.
     rng = np.random.default_rng(17)
     evaluations = []
-    for name, point in (_meeting_points(cube) if meeting is None
-                        else [('given', np.array(meeting['point'], float))]):
+    candidate_points = (_meeting_points(cube) if meeting is None
+                        else [('given', np.array(meeting['point'], float))])
+    unexcluded = [(name, pt) for name, pt in candidate_points if name not in excluded]
+    if not unexcluded:
+        unexcluded = candidate_points
+
+    for name, point in unexcluded:
         if meeting is not None:
             seeds = [home if sample == 0 else np.clip(home + rng.normal(0, 1, 14),
                                                       limits[:, 0] + 1e-6, limits[:, 1] - 1e-6)
@@ -156,23 +191,43 @@ def plan_handover_geometry(env, giver: str, obj: str, receiver_bias: float = .01
         else:
             seeds = [home] + [np.clip(home + rng.normal(0, 1, 14), limits[:, 0] + 1e-6, limits[:, 1] - 1e-6)
                               for _ in range(SEEDS_PER_CANDIDATE - 1)]
-        evaluations.append(attempt(name, point, seeds))
-    winner = select_winner(evaluations)
-    if winner is None:
+        for receiver_bias in biases:
+            evaluations.append(attempt(name, point, receiver_bias, seeds))
+
+    solvable = [item for item in evaluations if item.get('solved') is not None]
+    if not solvable:
         worst = min((item['error'] for item in evaluations if item['error'] is not None), default=None)
         raise ValueError('No collision-free coupled handover pose fits the measured grasp '
                          f'(best kinematic residual {worst if worst is not None else float("nan"):.4f}, '
                          f'candidates {[item["name"] for item in evaluations]})')
+
+    # Rank solvable candidates by coupled residual (matching select_winner's contract).
+    solvable.sort(key=lambda item: float(item['error']))
     slices = {"left": slice(0, 7), "right": slice(7, 14)}
-    geometry = HandoverGeometry(winner['obj_p'], winner['donor_r'],
-                                winner['solved'].x[slices[giver]], winner['solved'].x[slices[receiver]],
-                                relative, receiver_bias, winner['error'])
-    geometry.meeting = {'point': [float(value) for value in winner['point']], 'measured': True,
-                        'chosen': winner['name'], 'residual': float(winner['error']),
-                        # Only plain data: this evidence travels back through the API.
-                        'evaluations': [{'name': item['name'],
-                                         'point': [float(value) for value in item['point']],
-                                         'error': None if item.get('error') is None else float(item['error']),
-                                         'collision_rejections': int(item.get('collision_rejections') or 0)}
-                                        for item in evaluations]}
-    return geometry
+    eval_summary = [{'name': item['name'],
+                     'point': [float(value) for value in item['point']],
+                     'receiver_bias': float(item.get('receiver_bias', .015)),
+                     'donor_travel_m': None if item.get('donor_travel_m') is None else float(item['donor_travel_m']),
+                     'error': None if item.get('error') is None else float(item['error']),
+                     'collision_rejections': int(item.get('collision_rejections') or 0)}
+                    for item in evaluations]
+    geometries: list[HandoverGeometry] = []
+    for item in solvable:
+        geometry = HandoverGeometry(item['obj_p'], item['donor_r'],
+                                    item['solved'].x[slices[giver]], item['solved'].x[slices[receiver]],
+                                    relative, float(item['receiver_bias']), float(item['error']))
+        geometry.meeting = {'point': [float(value) for value in item['point']], 'measured': True,
+                            'chosen': item['name'], 'residual': float(item['error']),
+                            'receiver_bias': float(item['receiver_bias']),
+                            'excluded': sorted(excluded),
+                            'evaluations': eval_summary}
+        geometries.append(geometry)
+    return geometries
+
+
+def plan_handover_geometry(env, giver: str, obj: str, receiver_bias: float = .015, *,
+                           meeting: dict | None = None, exclude_meetings=()) -> HandoverGeometry:
+    return plan_handover_candidates(
+        env, giver, obj, receiver_biases=(receiver_bias,), meeting=meeting,
+        exclude_meetings=exclude_meetings,
+    )[0]

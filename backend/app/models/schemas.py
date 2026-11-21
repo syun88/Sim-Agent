@@ -32,8 +32,9 @@ class PlanStep(BaseModel):
     receiver: ArmName | None = None
     action_index: int | None = None
     grasp_offset_x: float = Field(default=0., ge=-.02, le=.02)
+    exclude_meetings: list[str] = Field(default_factory=list)
     height_cm: float | None = Field(default=None, ge=1, le=10)
-    volume_ml: float | None = Field(default=None, ge=5, le=35)
+    volume_ml: float | None = Field(default=None, ge=5, le=130)
     stroke_cm: float | None = Field(default=None, ge=2, le=30)
     release_speed_m_s: float | None = Field(default=None, ge=.2, le=3.)
     flight_time_s: float | None = Field(default=None, ge=.10, le=1.0)

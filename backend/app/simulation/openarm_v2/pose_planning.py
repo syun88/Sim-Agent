@@ -17,57 +17,90 @@ controller. ``OpenArmV2Controller.solve_ik`` uses this same solve, so the cell h
 """
 from __future__ import annotations
 
+import math
+
 import numpy as np
 
-from backend.app.simulation.transform import orientation_error
+from backend.app.simulation.transform import _mat_to_quat_tuple, orientation_error, orientation_error_from_quat
 
 
 def solve_from_seed(env, kinematics, limits, target_position, target_rotation, seed, max_iterations) -> dict:
     """One damped least-squares solve from one seed, with joint-limit avoidance."""
     rotation_tolerance_ok = getattr(env, "ik_rotation_tolerance", .015)
     position_tolerance_ok = getattr(env, "ik_position_tolerance", .002)
-    q = np.clip(np.asarray(seed, float), limits[:, 0], limits[:, 1])
-    best_q, best_error = q.copy(), np.inf
+    limits_arr = np.asarray(limits, float)
+    low = limits_arr[:, 0]
+    high = limits_arr[:, 1]
+    braking = np.minimum(0.2, high - low)
+    target_pos = np.asarray(target_position, float)
+    quat_desired = None if target_rotation is None else _mat_to_quat_tuple(target_rotation)
+    q = np.clip(np.asarray(seed, float), low, high)
+    n_dof = len(q)
+    J = np.empty((6, n_dof), dtype=float)
+    task = np.empty(6, dtype=float)
+    # Damping tuned between the official lm_damping (0.01) and the previous
+    # value (0.0007): large enough to avoid oscillation near singularities,
+    # small enough to converge to < 1e-3.
+    eye6_damped = 0.002 * np.eye(6)
+    evaluate_into = getattr(kinematics, "evaluate_into", None)
+
+    best_q = q.copy()
+    best_error = math.inf
+    best_perr_norm = None
+    best_oerr_norm = None
     for _ in range(max_iterations):
-        position, rotation, linear_jacobian, angular_jacobian = kinematics.evaluate(q)
-        perr = np.asarray(target_position, float) - position
-        oerr = np.zeros(3) if target_rotation is None else orientation_error(rotation, target_rotation)
-        error = float(np.linalg.norm(perr) + np.linalg.norm(oerr) * 0.2)
+        if evaluate_into is not None:
+            position, rotation = evaluate_into(q, J)
+        else:
+            position, rotation, linear_jacobian, angular_jacobian = kinematics.evaluate(q)
+            J[:3] = linear_jacobian
+            J[3:] = angular_jacobian
+        perr = target_pos - position
+        perr_norm = math.sqrt(float(perr[0] * perr[0] + perr[1] * perr[1] + perr[2] * perr[2]))
+        if quat_desired is None:
+            oerr_norm = 0.0
+            task[3:] = 0.0
+        else:
+            oerr = orientation_error_from_quat(rotation, quat_desired)
+            oerr_norm = math.sqrt(float(oerr[0] * oerr[0] + oerr[1] * oerr[1] + oerr[2] * oerr[2]))
+            task[3:] = oerr * 0.125
+        error = perr_norm + oerr_norm * 0.2
         if error < best_error:
             best_error = error
             best_q = q.copy()
-        if np.linalg.norm(perr) < position_tolerance_ok and np.linalg.norm(oerr) < rotation_tolerance_ok:
+            best_perr_norm = perr_norm
+            best_oerr_norm = oerr_norm
+        if perr_norm < position_tolerance_ok and oerr_norm < rotation_tolerance_ok:
             break
-        J = np.vstack([linear_jacobian, angular_jacobian])
         # Weighted task vector matching the official openarm_control cost ratio
-        # (position_cost=12.0, orientation_cost=1.5 → weight 1.5/12.0 = 0.125).
-        task = np.concatenate([perr, oerr * 0.125])
-        # Damping tuned between the official lm_damping (0.01) and the previous
-        # value (0.0007): large enough to avoid oscillation near singularities,
-        # small enough to converge to < 1e-3.
-        damping = 0.002
-        dq = J.T @ np.linalg.solve(J @ J.T + damping * np.eye(6), task)
-        step = np.linalg.norm(dq)
+        # (position_cost=12.0, orientation_cost=1.5 -> weight 1.5/12.0 = 0.125).
+        task[:3] = perr
+        dq = J.T @ np.linalg.solve(J @ J.T + eye6_damped, task)
+        step = math.sqrt(float(np.dot(dq, dq)))
         if step > 0.12:
             dq *= 0.12 / step
         # Joint limit avoidance: pull away from limits when close (official joint_limit_gain=0.95).
-        for j in range(len(q)):
-            margin = limits[j, 1] - limits[j, 0]
-            lower_dist = q[j] - limits[j, 0]
-            upper_dist = limits[j, 1] - q[j]
-            braking_distance = min(0.2, margin)
-            if lower_dist < braking_distance and dq[j] < 0.0:
-                scale = max(0.0, (lower_dist / braking_distance) ** 2)
-                dq[j] *= scale
-            elif upper_dist < braking_distance and dq[j] > 0.0:
-                scale = max(0.0, (upper_dist / braking_distance) ** 2)
-                dq[j] *= scale
-        q = np.clip(q + dq, limits[:, 0], limits[:, 1])
-    best_position, best_rotation, _, _ = kinematics.evaluate(best_q)
+        lower_dist = q - low
+        upper_dist = high - q
+        mask_lo = (lower_dist < braking) & (dq < 0.0)
+        if mask_lo.any():
+            scale = np.maximum(0.0, lower_dist[mask_lo] / braking[mask_lo])
+            dq[mask_lo] *= scale * scale
+        mask_hi = (upper_dist < braking) & (dq > 0.0)
+        if mask_hi.any():
+            scale = np.maximum(0.0, upper_dist[mask_hi] / braking[mask_hi])
+            dq[mask_hi] *= scale * scale
+        q = np.clip(q + dq, low, high)
+
+    if best_perr_norm is None:
+        best_position, best_rotation, _, _ = kinematics.evaluate(best_q)
+        best_perr_norm = float(np.linalg.norm(target_pos - best_position))
+        best_oerr_norm = (0.0 if target_rotation is None else
+                          float(np.linalg.norm(orientation_error(best_rotation, target_rotation))))
     return {"q": best_q, "error": float(best_error),
-            "position_error": float(np.linalg.norm(np.asarray(target_position, float) - best_position)),
-            "attitude_error": (0. if target_rotation is None else
-                               float(np.linalg.norm(orientation_error(best_rotation, target_rotation))))}
+            "position_error": float(best_perr_norm),
+            "attitude_error": float(best_oerr_norm)}
+
 
 
 def ik_seeds(env, side, limits, count=12) -> list:

@@ -65,3 +65,20 @@ def test_a_streamed_frame_is_served_as_an_image():
         assert served.status_code == 200
         assert served.headers['content-type'] == 'image/jpeg'
         assert served.content == b'\xff\xd8\xff\xd9'
+
+
+def test_live_mjpeg_stream_pushes_posted_frame():
+    from backend.app import main as api
+
+    api.app.state.view_frame = None
+    api.app.state.view_frame_seq = 0
+    with TestClient(app) as client:
+        posted = client.post('/api/genesis/frame', content=b'\xff\xd8\xff\xd9',
+                             headers={'Content-Type': 'application/octet-stream'})
+        assert posted.status_code == 200
+        with client.stream('GET', '/api/stream.mjpg?max_frames=1') as stream:
+            assert stream.status_code == 200
+            assert 'multipart/x-mixed-replace' in stream.headers['content-type']
+            body = b''.join(stream.iter_bytes())
+            assert b'Content-Type: image/jpeg' in body
+            assert b'\xff\xd8\xff\xd9' in body
