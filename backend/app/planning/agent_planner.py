@@ -108,7 +108,7 @@ def compact_scene(state: dict) -> dict:
         'workspace': {'table_height_m': (state.get('workspace') or {}).get('table_height_m')},
         'grasp_mode': state.get('grasp_mode'),
     }
-    for key in ('fluid', 'discourse'):
+    for key in ('fluid', 'discourse', 'support_relations'):
         if state.get(key):
             compact[key] = state[key]
     return {key: value for key, value in compact.items() if value not in (None, [], {})}
@@ -536,6 +536,55 @@ class AgentPlanner:
         if output.get('covered') is not True or output.get('omitted_or_unsupported') != []:
             raise GroundingError('INCOMPLETE_SEMANTIC_COVERAGE: '+str(output.get('reason','uncovered requested work')))
         return output
+
+    def answer_observation(self, instruction: str, state: dict) -> dict | None:
+        """Let the configured AI model answer a pure scene-observation question strictly from live state.
+
+        Scene- and language-agnostic: uses no hardcoded phrase regexes or object tables.
+        Returns None when no AI model is enabled or when the request is not an observation question.
+        """
+        if not self.enabled or not (instruction or "").strip():
+            return None
+        schema = {
+            "type": "object",
+            "properties": {
+                "is_query": {"type": "boolean"},
+                "answer": {"type": ["string", "null"]},
+            },
+            "required": ["is_query", "answer"],
+            "additionalProperties": False,
+        }
+        system = (
+            "Decide whether the user's message is a pure question asking about the current observed scene "
+            "(positions, held objects, support relations, fluid volumes, available capabilities) rather than a "
+            "robot motion request, an unsupported physical task, or a plain greeting. "
+            "If and only if it is a pure scene-observation question, set is_query=true and answer concisely "
+            "in the user's language using ONLY values present in the provided observed scene JSON. Never invent "
+            "unobserved facts or claim an action occurred. Otherwise set is_query=false and answer=null. "
+            "Return JSON only."
+        )
+        scene_view = compact_scene(state)
+        try:
+            raw = self._complete(
+                [
+                    {"role": "system", "content": system},
+                    {
+                        "role": "user",
+                        "content": json.dumps(
+                            {"instruction": instruction, "observed_scene": scene_view, "output_schema": schema},
+                            ensure_ascii=False,
+                        ),
+                    },
+                ],
+                timeout=12.0,
+                max_tokens=300,
+            )
+            output = self._extract_json(raw)
+        except Exception:
+            return None
+        if output.get("is_query") is True and isinstance(output.get("answer"), str) and output["answer"].strip():
+            return {"answer": output["answer"].strip(), "observed": scene_view}
+        return None
 
     def _shadow_plan(self, instruction, state, memory, fallback):
         """Ask the model what it would have said, on a request the rules already answered. Record only.

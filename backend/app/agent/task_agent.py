@@ -312,7 +312,11 @@ class TaskAgent:
             prog_b, body_goals_precompiled, body_assump = compiled_body
             plan = Brain.build_agent_plan(instruction, prog_b, initial, body_goals_precompiled, assumptions=body_assump)
         except PlannerProviderError as error:
-            query_reply = Brain.answer_state_query(instruction, initial) if body_mode else None
+            query_reply = (
+                self.planner.answer_observation(instruction, initial)
+                if error.category == 'UNSUPPORTED_TASK' and hasattr(self.planner, 'answer_observation')
+                else None
+            )
             if query_reply is not None:
                 announce({'kind': 'state_query', 'explanation': query_reply['answer'], 'observed': query_reply['observed']})
                 return finish({

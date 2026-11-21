@@ -18,111 +18,6 @@ from backend.app.planning.task_program import TaskAction, TaskProgram, observed_
 BODY_SUPPORTED_OPS = frozenset({"pick", "place", "handover", "open", "pour", "home"})
 
 
-_ACTION_VERB_RE = re.compile(
-    r"置(?:い|け|く)|拾(?:っ|え|う)|掴(?:ん|め|む)|持(?:っ|て|つ)|取(?:っ|れ|る)|"
-    r"渡(?:し|せ|す)|放(?:し|せ|す)|離(?:し|せ|す)|積(?:ん|め|む)|乗(?:せ|せる)|重ね|"
-    r"注(?:い|げ|ぐ)|そそ(?:い|ぐ)|戻(?:っ|し|す|る)|帰(?:っ|る)|投げ|"
-    r"\b(?:put|place|move|pick|grab|grasp|hold|hand|pass|release|drop|stack|pour|fill|throw|toss|return|go\s+home)\b",
-    re.I,
-)
-_STATE_QUERY_RE = re.compile(
-    r"今どうなっ|今の状態|状態を教え|状況(?:を教え|は)|何を持っ|手に(?:は)?何|"
-    r"どこ(?:にあ|です|だ|\?|？)|位置(?:を教え|は)|"
-    r"(?:ワイン|ボトル|グラス).*(?:何\s*ml|残|入っ|量)|(?:残量|どれくらい残)|"
-    r"\b(?:what(?:'s|\s+is)\s+(?:the\s+)?(?:current\s+)?(?:state|status)|status\s*\?|"
-    r"what\s+are\s+you\s+holding|where\s+is\b|how\s+much\s+(?:wine|liquid))\b",
-    re.I,
-)
-_PRONOUN_RE = re.compile(r"それ|これ|さっきの|その(?:物体|キューブ|ボトル)|\b(?:it|that|that\s+one)\b", re.I)
-_OTHER_HAND_RE = re.compile(r"反対の?手|もう片方の?手|逆の?手|別の?手|\b(?:other|opposite)\s+(?:hand|arm)\b", re.I)
-
-
-def _match_object_in_text(text: str, objs: dict[str, dict], *, exclude: set[str] | None = None) -> str | None:
-    skip = exclude or set()
-    candidates: list[tuple[int, str]] = []
-    patterns = (
-        ("red_cube", r"red[ _]*cube|赤い?(?:キューブ|ブロック|箱|やつ)?(?!の?ゾーン)|\bred\b"),
-        ("blue_cube", r"blue[ _]*cube|青い?(?:キューブ|ブロック|箱|やつ)|(?!.*(?:blue[ _]*(?:zone|target)|青(?:い|の)?(?:ゾーン|エリア)))(?:\bblue\b|青(?:を|は|が))"),
-        ("wine_bottle", r"wine[ _]*bottle|ワインボトル|ボトル|\bbottle\b|ワイン|\bwine\b"),
-        ("wine_glass", r"wine[ _]*glass|ワイングラス|グラス|\bglass\b|\bgrass\b"),
-    )
-    for oid, pat in patterns:
-        if oid in objs and oid not in skip:
-            m = re.search(pat, text, re.I)
-            if m:
-                candidates.append((m.start(), oid))
-    for oid in objs:
-        if oid not in skip and oid.lower() in text:
-            candidates.append((text.index(oid.lower()), oid))
-    if not candidates:
-        return None
-    candidates.sort(key=lambda item: item[0])
-    return candidates[0][1]
-
-
-def _extract_relative_pair(
-    clause: str,
-    objs: dict[str, dict],
-    last_obj: str | None,
-) -> tuple[str, str, str] | None:
-    """Parse relative/stacking placement in Japanese or English.
-
-    Returns (moving_obj, reference_obj, relation) or None.
-    """
-    rel_patterns_ja = (
-        ("on", r"の?(?:上|うえ)に"),
-        ("left_of", r"の?(?:左|ひだり)(?:側|横)?(?:\d+(?:\.\d+)?\s*(?:cm|センチ))?に"),
-        ("right_of", r"の?(?:右|みぎ)(?:側|横)?(?:\d+(?:\.\d+)?\s*(?:cm|センチ))?に"),
-        ("front_of", r"の?(?:手前|前)(?:側)?(?:\d+(?:\.\d+)?\s*(?:cm|センチ))?に"),
-        ("behind", r"の?(?:奥|後ろ|うしろ)(?:側)?(?:\d+(?:\.\d+)?\s*(?:cm|センチ))?に"),
-        ("near", r"の?(?:隣|となり|横|よこ|近く|そば)(?:\d+(?:\.\d+)?\s*(?:cm|センチ))?に"),
-    )
-    for rel, pat in rel_patterns_ja:
-        m = re.search(pat, clause)
-        if not m:
-            continue
-        before = clause[: m.start()]
-        after = clause[m.end() :]
-        # Pattern A: "<obj>を<ref>の上に積んで" -> before has both obj and ref
-        if "を" in before:
-            left_part, ref_part = before.rsplit("を", 1)
-            ref_obj = _match_object_in_text(ref_part, objs)
-            mov_obj = _match_object_in_text(left_part, objs, exclude={ref_obj} if ref_obj else set())
-            if mov_obj is None and _PRONOUN_RE.search(left_part) and last_obj in objs and last_obj != ref_obj:
-                mov_obj = last_obj
-            if mov_obj and ref_obj and mov_obj != ref_obj:
-                return mov_obj, ref_obj, rel
-        # Pattern B: "<ref>の上に<obj>を乗せて" -> ref in before, obj in after
-        ref_obj = _match_object_in_text(before, objs)
-        mov_obj = _match_object_in_text(after, objs, exclude={ref_obj} if ref_obj else set())
-        if mov_obj is None and _PRONOUN_RE.search(after) and last_obj in objs and last_obj != ref_obj:
-            mov_obj = last_obj
-        if mov_obj and ref_obj and mov_obj != ref_obj:
-            return mov_obj, ref_obj, rel
-
-    rel_patterns_en = (
-        ("on", r"\b(?:on\s+top\s+of|onto|on)\b"),
-        ("left_of", r"\b(?:to\s+the\s+)?left\s+of\b"),
-        ("right_of", r"\b(?:to\s+the\s+)?right\s+of\b"),
-        ("front_of", r"\b(?:in\s+)?front\s+of\b"),
-        ("behind", r"\bbehind\b"),
-        ("near", r"\b(?:next\s+to|beside|near)\b"),
-    )
-    for rel, pat in rel_patterns_en:
-        m = re.search(pat, clause, re.I)
-        if not m:
-            continue
-        before = clause[: m.start()]
-        after = clause[m.end() :]
-        ref_obj = _match_object_in_text(after, objs)
-        mov_obj = _match_object_in_text(before, objs, exclude={ref_obj} if ref_obj else set())
-        if mov_obj is None and _PRONOUN_RE.search(before) and last_obj in objs and last_obj != ref_obj:
-            mov_obj = last_obj
-        if mov_obj and ref_obj and mov_obj != ref_obj:
-            return mov_obj, ref_obj, rel
-    return None
-
-
 def _has_strict_spill_request(instruction: str) -> bool:
     return bool(
         re.search(
@@ -412,115 +307,23 @@ class Brain:
         return goals
 
     @classmethod
-    def answer_state_query(cls, instruction: str, state: dict) -> dict | None:
-        """Answer a pure observation/status question strictly from live Genesis world state.
-
-        Never matches action requests or greetings (e.g. 'こんにちは').
-        """
-        norm = unicodedata.normalize("NFKC", instruction).strip()
-        if not norm or _ACTION_VERB_RE.search(norm) or not _STATE_QUERY_RE.search(norm):
-            return None
-        holds = observed_holds(state)
-        objs = state.get("objects") or []
-        fluid = state.get("fluid")
-        supports = state.get("support_relations") or []
-        is_english = bool(re.search(r"[a-zA-Z]{4,}", norm)) and not bool(re.search(r"[ぁ-んァ-ヶ一-龯]", norm))
-
-        if is_english:
-            parts = [
-                f"Hands: left={holds.get('left') or 'empty'}, right={holds.get('right') or 'empty'}."
-            ]
-            for o in objs:
-                pos = o.get("position")
-                if pos is not None:
-                    coords = ", ".join(f"{float(v):.3f}" for v in pos)
-                    parts.append(f"{o['id']}: ({coords}) m")
-            if fluid:
-                parts.append(
-                    f"Fluid: bottle={float(fluid.get('bottle_ml', 0.0)):.2f} mL, "
-                    f"glass={float(fluid.get('glass_ml', 0.0)):.2f} mL, "
-                    f"spilled={float(fluid.get('spilled_ml', 0.0)):.2f} mL, "
-                    f"in_flight={float(fluid.get('in_flight_ml', 0.0)):.2f} mL."
-                )
-            answer = " ".join(parts)
-        else:
-            parts = [
-                f"把持状態: 左手={holds.get('left') or '空'} / 右手={holds.get('right') or '空'}"
-            ]
-            for o in objs:
-                pos = o.get("position")
-                if pos is not None:
-                    coords = ", ".join(f"{float(v):.3f}" for v in pos)
-                    parts.append(f"{o['id']}: ({coords}) m")
-            if supports:
-                rel_txt = ", ".join(f"{s.get('upper')} on {s.get('lower')}" for s in supports if s.get("upper") and s.get("lower"))
-                if rel_txt:
-                    parts.append(f"支持関係: {rel_txt}")
-            if fluid:
-                parts.append(
-                    f"流体: ボトル {float(fluid.get('bottle_ml', 0.0)):.2f} mL / "
-                    f"グラス {float(fluid.get('glass_ml', 0.0)):.2f} mL / "
-                    f"こぼれ {float(fluid.get('spilled_ml', 0.0)):.2f} mL / "
-                    f"空中 {float(fluid.get('in_flight_ml', 0.0)):.2f} mL"
-                )
-            answer = " / ".join(parts)
-
-        return {
-            "answer": answer,
-            "observed": {
-                "holds": holds,
-                "objects": [{k: o.get(k) for k in ("id", "position", "held_by")} for o in objs],
-                "support_relations": supports,
-                **({"fluid": fluid} if fluid else {}),
-            },
-        }
-
-    @classmethod
     def compile_instruction(cls, instruction: str, state: dict) -> tuple[TaskProgram, list[BodyGoal], list[str]] | None:
-        """Synthesize declarative goals & TaskProgram directly for unfamiliar natural phrasing.
-
-        Supports single- and multi-clause Japanese/English requests including:
-        - Pouring (`"wineをgrassにこぼさずにきれいに注ぐ"`, `"ワインを少し注いで"`, `"20ml注いで"`)
-        - Zone placement, stacking (`"青を赤の上に積んで"`), relative placement (`"赤を青の左に置いて"`)
-        - Direct pick/hold, handover (`"それを右手に渡して"`, `"反対の手に渡して"`), release (`"放して"`)
-        - Multi-turn pronouns (`"それ"`, `"it"`) grounded via observed holds and `state["discourse"]`
-        - Mixed-scene compound instructions and explicit home return
-        """
+        """Minimal offline fallback when no AI planner parsed the request."""
         norm = unicodedata.normalize("NFKC", instruction).lower().strip()
         objs = _available_objects(state)
-        zone_map = {t["id"]: t["id"] for t in (state.get("targets") or []) if "id" in t}
-        holds = observed_holds(state)
-        discourse = state.get("discourse") or {}
-        held_pairs = [(side, oid) for side, oid in holds.items() if oid]
-        last_obj: str | None = held_pairs[0][1] if len(held_pairs) == 1 else discourse.get("last_object")
-        last_arm: str | None = held_pairs[0][0] if len(held_pairs) == 1 else discourse.get("last_arm")
         explicit_arms = set(arm_mentions(instruction))
+        arm_hint = arm_mentions(instruction)[0] if len(set(arm_mentions(instruction))) == 1 else None
         assumptions: list[str] = []
 
-        clauses = [
-            c.strip()
-            for c in re.split(r"[、,\n]|それから|そして|その後|ついでに|\band\s+then\b|\bthen\b", norm)
-            if c.strip()
-        ]
-        if not clauses:
-            return None
-
-        actions: list[TaskAction] = []
-        for clause in clauses:
-            clause_arms = arm_mentions(clause)
-            clause_arm = clause_arms[0] if len(set(clause_arms)) == 1 else None
-
-            # 1) Pouring / filling intent (including misspelled "grass" for "glass")
-            pour_intent = bool(re.search(r"注(?:ぐ|いで|げ)|そそ(?:ぐ|いで)|\bpour\b|\bfill\b", clause))
-            wine_mention = bool(re.search(r"wine|ワイン|ボトル", clause)) and bool(re.search(r"glass|grass|グラス", clause))
-            if pour_intent or ("wine_bottle" in objs and "wine_glass" in objs and wine_mention):
-                src = "wine_bottle" if "wine_bottle" in objs else next((k for k in objs if "bottle" in k), None)
-                dst = "wine_glass" if "wine_glass" in objs else next((k for k in objs if "glass" in k), None)
-                if not (src and dst):
-                    return None
-                vol = _extract_volume_ml(clause)
+        # 1) Pouring / filling intent (including misspelled "grass" for "glass")
+        pour_intent = bool(re.search(r"注(?:ぐ|いで|げ)|そそ(?:ぐ|いで)|\bpour\b|\bfill\b", norm))
+        if pour_intent or ("wine_bottle" in objs and "wine_glass" in objs and re.search(r"wine|ワイン|ボトル", norm) and re.search(r"glass|grass|グラス", norm)):
+            src = "wine_bottle" if "wine_bottle" in objs else next((k for k in objs if "bottle" in k), None)
+            dst = "wine_glass" if "wine_glass" in objs else next((k for k in objs if "glass" in k), None)
+            if src and dst:
+                vol = _extract_volume_ml(norm)
                 if vol is None:
-                    vol, pour_reason = recommended_pour_volume_ml(state, clause)
+                    vol, pour_reason = recommended_pour_volume_ml(state, norm)
                     assumptions.append(pour_reason)
                 else:
                     from backend.app.simulation.genesis_backend.wine import GLASS_RIM_CAPACITY_ML
@@ -532,108 +335,53 @@ class Brain:
                         return None
                     if bottle_ml is not None and vol + 2.0 > float(bottle_ml):
                         return None
-                if _has_strict_spill_request(clause):
+                if _has_strict_spill_request(norm):
                     assumptions.append("Clean/no-spill phrasing enforces closed-loop max_spill <= 0.1 mL")
-                if "grass" in clause and "glass" not in clause:
+                if "grass" in norm and "glass" not in norm:
                     assumptions.append("Normalized 'grass' to observed scene vessel 'wine_glass'")
-                actions.append(TaskAction(op="pour", object=src, target=dst, arm=clause_arm, volume_ml=vol))
-                last_obj = src
-                if clause_arm:
-                    last_arm = clause_arm
-                continue
-
-            # 2) Explicit home / initial posture return
-            if re.fullmatch(
-                r"(?:(?:両|[左右]の?)(?:手|腕|アーム)|(?:手|腕|アーム))?(?:を|は)?\s*"
-                r"(?:(?:初期姿勢|初期位置|ホーム|元の?(?:姿勢|位置)|home)(?:に|へ)?\s*)?"
-                r"(?:戻(?:って|して|す|る)|帰(?:って|る))(?:ください|下さい|お願い(?:します)?)?[。.!！\s]*"
-                r"|(?:初期姿勢|初期位置|ホーム|\b(?:return|go)\s+home\b|\bhome\b)[。.!！\s]*",
-                clause,
-                re.I,
-            ):
-                actions.append(TaskAction(op="home", arm=clause_arm))
-                continue
-
-            # 3) Release / drop held object
-            if re.search(r"放(?:し|せ|す)|離(?:し|せ|す)|手を開(?:い|け)|\brelease\b|\bdrop\b|\blet\s+go\b", clause, re.I):
-                obj = _match_object_in_text(clause, objs)
-                if obj is None and (last_obj in objs or held_pairs):
-                    obj = last_obj if last_obj in objs else held_pairs[0][1]
-                if obj is not None:
-                    actions.append(TaskAction(op="open", object=obj, arm=clause_arm))
-                    last_obj = obj
-                    continue
-
-            # 4) Handover to specified or opposite hand
-            if re.search(r"渡(?:し|せ|す)|わたし|\bhand(?:\s+it)?\s*over\b|\bhand\b.*\bto\b|\bpass\b.*\bto\b|\bhandover\b", clause, re.I):
-                obj = _match_object_in_text(clause, objs)
-                if obj is None and last_obj in objs:
-                    obj = last_obj
-                if obj is not None:
-                    giver = None
-                    receiver = None
-                    if len(clause_arms) >= 2 and clause_arms[0] != clause_arms[-1]:
-                        giver, receiver = clause_arms[0], clause_arms[-1]
-                    elif len(clause_arms) == 1:
-                        receiver = clause_arms[0]
-                    elif _OTHER_HAND_RE.search(clause):
-                        cur_holder = next((s for s, o in holds.items() if o == obj), None) or last_arm or _choose_default_arm(obj, state)
-                        giver = cur_holder
-                        receiver = "right" if cur_holder == "left" else "left"
-                    if receiver is not None:
-                        actions.append(TaskAction(op="handover", object=obj, arm=giver, receiver=receiver))
-                        last_obj = obj
-                        last_arm = receiver
-                        continue
-
-            # 5) Stacking or relative placement between two objects
-            rel_match = _extract_relative_pair(clause, objs, last_obj)
-            if rel_match is not None:
-                mov_obj, ref_obj, rel = rel_match
-                dist = motion_distance_cm(clause)
-                actions.append(
-                    TaskAction(op="place", object=mov_obj, target=ref_obj, arm=clause_arm, relation=rel, distance_cm=dist)
+                prog = TaskProgram(
+                    actions=[TaskAction(op="pour", object=src, target=dst, arm=arm_hint, volume_ml=vol)],
+                    assumptions=assumptions,
                 )
-                last_obj = mov_obj
-                if clause_arm:
-                    last_arm = clause_arm
-                continue
+                goals = cls.goals_from_program(prog, state, instruction=instruction, explicit_arms=explicit_arms)
+                return prog, goals, assumptions
 
-            # 6) Zone placement
+        # 2) Multi-object / single-object placement phrasing fallback
+        clauses = [c.strip() for c in re.split(r"[、,\n]|それから|そして|\bthen\b", norm) if c.strip()]
+        actions: list[TaskAction] = []
+        zone_map = {t["id"]: t["id"] for t in (state.get("targets") or []) if "id" in t}
+        for clause in clauses:
+            obj = None
+            if "red_cube" in objs and re.search(r"\bred\b|赤", clause):
+                obj = "red_cube"
+            elif "blue_cube" in objs and re.search(r"\bblue\b|青", clause):
+                if not re.search(r"blue[ _]*(?:zone|target)|青(?:い|の)?(?:ゾーン|エリア)", clause) or re.search(r"青(?:を|は)|blue(?:_cube)?\s+(?:in|to|on)", clause):
+                    obj = "blue_cube"
+            if obj is None:
+                continue
             target = None
             if "blue_zone" in zone_map and re.search(r"blue[ _]*(?:zone|target)|青(?:い|の)?(?:ゾーン|エリア|に|へ)", clause):
                 target = "blue_zone"
             elif "green_zone" in zone_map and re.search(r"green[ _]*(?:zone|target)|緑(?:の|色の)?(?:ゾーン|エリア|に|へ)", clause):
                 target = "green_zone"
             if target:
-                obj = _match_object_in_text(clause, objs)
-                if obj is None and (_PRONOUN_RE.search(clause) or (last_obj in objs and not re.search(r"キューブ|cube|ボトル|bottle", clause))):
-                    obj = last_obj if last_obj in objs else None
-                if obj is not None:
-                    dist = motion_distance_cm(clause)
-                    actions.append(TaskAction(op="place", object=obj, target=target, arm=clause_arm, distance_cm=dist))
-                    last_obj = obj
-                    if clause_arm:
-                        last_arm = clause_arm
-                    continue
-
-            # 7) Direct pick / hold
-            if re.search(r"拾(?:っ|え|う)|掴(?:ん|め|む)|持(?:っ|て|つ)|取(?:っ|れ|る)|\b(?:pick\s*up|pick|grab|grasp|hold)\b", clause, re.I):
-                obj = _match_object_in_text(clause, objs)
-                if obj is None and _PRONOUN_RE.search(clause) and last_obj in objs:
-                    obj = last_obj
-                if obj is not None:
-                    actions.append(TaskAction(op="pick", object=obj, arm=clause_arm))
-                    last_obj = obj
-                    if clause_arm:
-                        last_arm = clause_arm
-                    continue
-
-            # An unrecognized clause means we should not silently drop part of the user's request.
-            return None
-
+                dist = motion_distance_cm(clause)
+                actions.append(TaskAction(op="place", object=obj, target=target, arm=arm_hint, distance_cm=dist))
         if actions:
             prog = TaskProgram(actions=actions, assumptions=assumptions)
+            goals = cls.goals_from_program(prog, state, instruction=instruction, explicit_arms=explicit_arms)
+            return prog, goals, assumptions
+
+        # 3) Explicit home / initial posture return request
+        if re.fullmatch(
+            r"(?:(?:両|[左右]の?)(?:手|腕|アーム)|(?:手|腕|アーム))?(?:を|は)?\s*"
+            r"(?:(?:初期姿勢|初期位置|ホーム|元の?(?:姿勢|位置)|home)(?:に|へ)?\s*)?"
+            r"(?:戻(?:って|して|す|る)|帰(?:って|る))(?:ください|下さい|お願い(?:します)?)?[。.!！\s]*"
+            r"|(?:初期姿勢|初期位置|ホーム|\b(?:return|go)\s+home\b|\bhome\b)[。.!！\s]*",
+            norm,
+            re.I,
+        ):
+            prog = TaskProgram(actions=[TaskAction(op="home", arm=arm_hint)], assumptions=assumptions)
             goals = cls.goals_from_program(prog, state, instruction=instruction, explicit_arms=explicit_arms)
             return prog, goals, assumptions
         return None

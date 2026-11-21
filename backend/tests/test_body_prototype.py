@@ -808,106 +808,98 @@ def test_wait_gripper_early_exits_on_settle_and_handles_minimal_mock():
     assert minimal.steps == int(0.15 / minimal.timestep)
 
 
-def test_brain_compiles_diverse_conversational_tasks_and_multiturn_discourse():
-    cubes_state = {
+def test_brain_lowers_typed_program_for_arbitrary_objects_and_deduplicates_checks():
+    from backend.app.planning.task_program import TaskAction, TaskProgram
+
+    generic_state = {
         "objects": [
-            {"id": "red_cube", "position": [0.44, 0.20, 1.022], "type": "cube"},
-            {"id": "blue_cube", "position": [0.46, -0.18, 1.022], "type": "cube"},
+            {"id": "beaker_alpha", "position": [0.44, 0.20, 1.022], "type": "vessel"},
+            {"id": "tray_beta", "position": [0.46, -0.18, 1.022], "type": "tray"},
         ],
-        "targets": [
-            {"id": "blue_zone", "position": [0.55, 0.25, 1.000]},
-            {"id": "green_zone", "position": [0.55, -0.25, 1.000]},
-        ],
+        "targets": [{"id": "zone_gamma", "position": [0.55, -0.25, 1.000]}],
         "robot": {"left_arm": {"held_object": None}, "right_arm": {"held_object": None}},
     }
 
-    # Stacking (JP + EN)
-    for phrase in ("青いキューブを赤いキューブの上に積んで", "stack blue on red"):
-        compiled = Brain.compile_instruction(phrase, cubes_state)
-        assert compiled is not None, phrase
-        _, goals, _ = compiled
-        assert len(goals) == 1 and goals[0].kind == "place"
-        assert goals[0].obj == "blue_cube" and goals[0].target == "red_cube" and goals[0].relation == "on"
-
-    # Relative placement with distance
-    compiled_rel = Brain.compile_instruction("赤いキューブを青いキューブの左5cmに置いて", cubes_state)
-    assert compiled_rel is not None
-    _, rel_goals, _ = compiled_rel
-    assert rel_goals[0].kind == "place" and rel_goals[0].obj == "red_cube" and rel_goals[0].target == "blue_cube"
-    assert rel_goals[0].relation == "left_of" and rel_goals[0].distance_cm == pytest.approx(5.0)
-
-    # Multi-turn pronoun + opposite hand handover (from discourse / held state)
-    held_state = {
-        **cubes_state,
-        "robot": {"left_arm": {"held_object": "red_cube"}, "right_arm": {"held_object": None}},
-        "discourse": {"last_object": "red_cube", "last_arm": "left"},
-    }
-    compiled_ho = Brain.compile_instruction("それを反対の手に渡して", held_state)
-    assert compiled_ho is not None
-    prog_ho, ho_goals, _ = compiled_ho
-    assert len(ho_goals) == 1 and ho_goals[0].kind == "handover"
-    assert ho_goals[0].obj == "red_cube" and ho_goals[0].arm == "left" and ho_goals[0].receiver == "right"
-    plan_ho = Brain.build_agent_plan("それを反対の手に渡して", prog_ho, held_state, ho_goals)
-    assert plan_ho.goal["checks"] == [{"type": "holding", "object": "red_cube", "arm": "right"}]
-
-    # Release held object
-    compiled_rel_act = Brain.compile_instruction("放して", held_state)
-    assert compiled_rel_act is not None
-    prog_rel, rel_act_goals, _ = compiled_rel_act
-    assert len(rel_act_goals) == 1 and rel_act_goals[0].kind == "release" and rel_act_goals[0].obj == "red_cube"
-    plan_rel = Brain.build_agent_plan("放して", prog_rel, held_state, rel_act_goals)
-    assert plan_rel.goal["checks"] == [{"type": "released", "object": "red_cube"}]
-
-    # Compound multi-clause: pick -> handover -> place -> home (no conflicting checks)
-    compiled_cmp = Brain.compile_instruction(
-        "赤いキューブを拾って、右手に渡して、緑のゾーンに置いて、それからホームに戻って", cubes_state
+    # 1) pick + handover collapses into single handover goal with non-conflicting final check
+    prog_ho = TaskProgram(
+        actions=[
+            TaskAction(op="pick", object="beaker_alpha", arm="left"),
+            TaskAction(op="handover", object="beaker_alpha", arm="left", receiver="right"),
+        ]
     )
-    assert compiled_cmp is not None
-    prog_cmp, cmp_goals, _ = compiled_cmp
-    assert [g.kind for g in cmp_goals] == ["place", "safe_retreat"]
-    assert cmp_goals[0].obj == "red_cube" and cmp_goals[0].target == "green_zone" and cmp_goals[0].receiver == "right"
-    plan_cmp = Brain.build_agent_plan("compound", prog_cmp, cubes_state, cmp_goals)
-    assert plan_cmp.goal["checks"] == [{"type": "placement", "object": "red_cube", "target": "green_zone"}]
+    assert Brain.supports_program(prog_ho) is True
+    goals_ho = Brain.goals_from_program(prog_ho, generic_state, explicit_arms={"left", "right"})
+    assert len(goals_ho) == 1 and goals_ho[0].kind == "handover"
+    assert goals_ho[0].obj == "beaker_alpha" and goals_ho[0].receiver == "right"
+    plan_ho = Brain.build_agent_plan("transfer beaker_alpha", prog_ho, generic_state, goals_ho)
+    assert plan_ho.goal["checks"] == [{"type": "holding", "object": "beaker_alpha", "arm": "right"}]
 
-    # Mixed scene: pour + place
-    mixed_state = {
-        **cubes_state,
-        "objects": cubes_state["objects"] + [
-            {"id": "wine_bottle", "position": BOTTLE_START.tolist(), "type": "bottle"},
-            {"id": "wine_glass", "position": GLASS_START.tolist(), "type": "glass"},
-        ],
-        "targets": cubes_state["targets"] + [{"id": "wine_glass", "position": (GLASS_START + np.array([0, 0, 0.143])).tolist()}],
-        "fluid": {"bottle_ml": 42.0, "glass_ml": 0.0, "spilled_ml": 0.0, "in_flight_ml": 0.0},
+    # 2) pick + open lowers to hold -> release and deduplicates final check to released
+    prog_rel = TaskProgram(
+        actions=[
+            TaskAction(op="pick", object="beaker_alpha"),
+            TaskAction(op="open", object="beaker_alpha"),
+        ]
+    )
+    assert Brain.supports_program(prog_rel) is True
+    goals_rel = Brain.goals_from_program(prog_rel, generic_state)
+    assert [g.kind for g in goals_rel] == ["hold", "release"]
+    plan_rel = Brain.build_agent_plan("pick and release", prog_rel, generic_state, goals_rel)
+    assert plan_rel.goal["checks"] == [{"type": "released", "object": "beaker_alpha"}]
+
+    # 3) relative placement on arbitrary objects + home
+    prog_rel_place = TaskProgram(
+        actions=[
+            TaskAction(op="place", object="beaker_alpha", target="tray_beta", relation="on"),
+            TaskAction(op="home"),
+        ]
+    )
+    goals_rp = Brain.goals_from_program(prog_rel_place, generic_state)
+    assert [g.kind for g in goals_rp] == ["place", "safe_retreat"]
+    assert goals_rp[0].obj == "beaker_alpha" and goals_rp[0].target == "tray_beta" and goals_rp[0].relation == "on"
+
+
+def test_agent_planner_answer_observation_is_llm_backed_and_scene_agnostic(monkeypatch):
+    import json
+    from backend.app.planning.agent_planner import AgentPlanner, compact_scene
+
+    state = {
+        "objects": [{"id": "beaker_alpha", "position": [0.44, 0.20, 1.05], "held_by": []}],
+        "targets": [{"id": "tray_beta", "position": [0.55, -0.20, 1.00]}],
+        "robot": {"available_arms": ["left", "right"], "left_arm": {"held_object": None}, "right_arm": {"held_object": None}},
+        "support_relations": [{"upper": "beaker_alpha", "lower": "tray_beta"}],
+        "discourse": {"last_object": "beaker_alpha", "last_arm": "left"},
     }
-    compiled_mix = Brain.compile_instruction("ワインをグラスに20ml注いで、それから赤いキューブを青いゾーンに置いて", mixed_state)
-    assert compiled_mix is not None
-    _, mix_goals, _ = compiled_mix
-    assert [g.kind for g in mix_goals] == ["pour", "place"]
-    assert mix_goals[0].volume_ml == pytest.approx(20.0)
-    assert mix_goals[1].obj == "red_cube" and mix_goals[1].target == "blue_zone"
+    compact = compact_scene(state)
+    assert compact["support_relations"] == [{"upper": "beaker_alpha", "lower": "tray_beta"}]
+    assert compact["discourse"]["last_object"] == "beaker_alpha"
 
-    # Must NOT silently drop an unrecognized clause
-    assert Brain.compile_instruction("赤いキューブを青いゾーンに置いて、それから空を飛んで", cubes_state) is None
+    # Disabled planner must return None (no canned regex answers)
+    monkeypatch.delenv("AI_AND_API_KEY", raising=False)
+    monkeypatch.delenv("AI_AND_BASE_URL", raising=False)
+    monkeypatch.delenv("AI_AND_MODEL", raising=False)
+    monkeypatch.setenv("OPENARM_LOCAL_PLANNER", "0")
+    disabled = AgentPlanner()
+    assert disabled.answer_observation("Where is beaker_alpha?", state) is None
 
+    # Enabled planner delegates cleanly to the LLM using compact_scene
+    monkeypatch.setenv("AI_AND_API_KEY", "sk-test")
+    monkeypatch.setenv("AI_AND_BASE_URL", "https://example.invalid/v1")
+    monkeypatch.setenv("AI_AND_MODEL", "test-model")
+    enabled = AgentPlanner()
+    seen = {}
 
-def test_brain_answers_state_queries_without_matching_greetings_or_actions():
-    wine_state = {
-        "objects": [
-            {"id": "wine_bottle", "position": [0.44, 0.29, 1.091], "held_by": []},
-            {"id": "wine_glass", "position": [0.62, 0.06, 1.006], "held_by": []},
-        ],
-        "robot": {"left_arm": {"held_object": None}, "right_arm": {"held_object": None}},
-        "fluid": {"bottle_ml": 37.5, "glass_ml": 4.75, "spilled_ml": 0.0, "in_flight_ml": 0.0},
-    }
-    q_jp = Brain.answer_state_query("ワインはあと何mL残ってる？", wine_state)
-    assert q_jp is not None and "37.50 mL" in q_jp["answer"] and "4.75 mL" in q_jp["answer"]
+    def fake_complete(messages, **kwargs):
+        seen["payload"] = json.loads(messages[-1]["content"])
+        if "Where" in seen["payload"]["instruction"]:
+            return json.dumps({"is_query": True, "answer": "beaker_alpha is on tray_beta at (0.44, 0.20, 1.05) m."})
+        return json.dumps({"is_query": False, "answer": None})
 
-    q_en = Brain.answer_state_query("What is the current state?", wine_state)
-    assert q_en is not None and "bottle=37.50 mL" in q_en["answer"]
-
-    assert Brain.answer_state_query("こんにちは", wine_state) is None
-    assert Brain.answer_state_query("空を飛んで", wine_state) is None
-    assert Brain.answer_state_query("赤いキューブを青いゾーンに置いて", wine_state) is None
+    monkeypatch.setattr(enabled, "_complete", fake_complete)
+    reply = enabled.answer_observation("Where is beaker_alpha?", state)
+    assert reply is not None and "beaker_alpha" in reply["answer"]
+    assert seen["payload"]["observed_scene"]["support_relations"] == [{"upper": "beaker_alpha", "lower": "tray_beta"}]
+    assert enabled.answer_observation("hello", state) is None
 
 
 def test_body_executor_handover_from_unheld_and_release():
