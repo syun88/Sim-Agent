@@ -202,7 +202,9 @@ class AgentPlanner:
             "release) and release_speed_m_s (0.2-3.0). A free rise of h metres needs about sqrt(2*9.81*h) m/s "
             "at release; short ramp with a long stroke is how to reach it. The skill returns the design and the "
             "measured release speed, so if a throw falls short, raise release_speed_m_s (or stroke_cm) and retry. "
-            "pour (wine_bottle into wine_glass, volume_ml 5 to 35, default 20). "
+            "pour (wine_bottle into wine_glass, volume_ml 5 to 130; inspect world_state.fluid for glass_comfortable_ml, "
+            "glass_remaining_comfortable_ml, glass_capacity_ml and bottle_pourable_ml, and choose a clean spill-free "
+            "volume up to the comfortable drinking limit bounded by available bottle liquid unless the user gives mL). "
             "navigate (drive the mobile base to a known object, stopping at arm's reach from it; only when "
             "capabilities.navigation is true). "
             "For imported robots, read capabilities.skills and detected grippers; never invent an unavailable skill or gripper. "
@@ -219,7 +221,9 @@ class AgentPlanner:
             "In '左側の赤いキューブの上', left describes red's location; the destination is ON red, not left_side. "
             "World +Y is left, -Y is right, +X is forward. Spatial relations use observed object positions. "
             "The glass is a fixed receiving vessel, not graspable. Throw only cubes, upward; default free-flight rise 3 cm. "
-            "Putting wine into a glass means pour liquid, never place the bottle in the glass. Unspecified small pour means 20 mL. "
+            "Putting wine into a glass means pour liquid, never place the bottle in the glass. When the user omits mL, "
+            "choose a clean spill-free volume up to world_state.fluid.glass_remaining_comfortable_ml capped by "
+            "bottle_pourable_ml (or a smaller amount if 'little'/'少し' is asked), and explain the choice in assumptions. "
             "Pour automatically returns the bottle upright to its starting table position and releases it; no extra place action is needed for that. "
             "Object 'it' means the last mentioned object; held:left/held:right mean what that hand actually holds. "
             "Optional arm null means current holder or nearer arm. A hand can hold one cube. "
@@ -807,7 +811,13 @@ class AgentPlanner:
                             raise GroundingError("Model invented explicit setdown actions bypassing canonical preparation")
                         if not self.capability_mode:
                             def signature(p):
-                                return program_signature(p)
+                                sig = program_signature(p)
+                                if not amounts:
+                                    sig = [
+                                        (row[:8] + (None,) + row[9:]) if row[0] == "pour_liquid" else row
+                                        for row in sig
+                                    ]
+                                return sig
                             if signature(candidate) != signature(fallback):
                                 raise GroundingError("Program changes explicit actions/hands in instruction. Expected: " + json.dumps(fallback.program, ensure_ascii=False))
                     valid, errors = validate_plan(candidate, state)
@@ -921,16 +931,24 @@ class AgentPlanner:
     @staticmethod
     def _already_at_target_basis(state: dict, obj: str, target: str) -> dict:
         """Whether the placement already holds, and the numbers that decided it."""
-        a = next((x.get("position") for x in state["objects"] if x["id"] == obj), None)
+        item = next((x for x in state["objects"] if x["id"] == obj), {})
+        a = item.get('position')
         b = next((x.get("position") for x in state["targets"] if x["id"] == target), None)
         if a is None or b is None:
             return {'satisfied': False, 'reason': 'NOT_OBSERVED'}
         held = next((s for s in ("left", "right")
                      if state.get("robot", {}).get(f"{s}_arm", {}).get("held_object") == obj), None)
         planar = sum((a[i] - b[i]) ** 2 for i in (0, 1)) ** .5
-        basis = {'satisfied': bool(planar <= .04 and abs(a[2] - b[2]) <= .05 and held is None),
+        from backend.app.skills.placement_geometry import measure_snapshot
+        geometry = measure_snapshot(state, obj, target)
+        speed = float(item.get('linear_speed_m_s', 0.))
+        basis = {'satisfied': bool(geometry['contained'] is True and abs(a[2] - b[2]) <= .05
+                                   and held is None and speed < .02),
+                 'linear_speed_m_s': speed,
+                 'placement_geometry': geometry,
                  'distance_m': float(planar), 'height_offset_m': float(abs(a[2] - b[2])),
-                 'tolerance_m': .04, 'height_tolerance_m': .05, 'object_position': list(a),
+                 'tolerance_m': .04 if geometry.get('region', {}).get('kind') == 'point' else None,
+                 'height_tolerance_m': .05, 'object_position': list(a),
                  'target_position': list(b), 'held_by': held}
         if held is not None:
             basis['reason'] = 'HELD_BY_ARM'

@@ -1,0 +1,811 @@
+"""Unit tests for the Brain + Body/Cerebellum architecture prototype."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import numpy as np
+import pytest
+from scipy.spatial.transform import Rotation
+
+from backend.app.body import (
+    BodyExecutor,
+    Brain,
+    FluidPourModel,
+    PourConstraint,
+    VesselProfile,
+    path_is_clear_generic,
+    plan_minimal_handover,
+    plan_minimal_safe_retreat,
+    plan_minimal_transit,
+    solve_minimal_ik,
+)
+from backend.app.planning.task_contract import TaskContract, requested_program
+from backend.app.planning.task_program import TaskAction, TaskProgram
+from backend.app.simulation.base import Frame
+from backend.app.simulation.genesis_backend.wine import BOTTLE_MOUTH, BOTTLE_START, GLASS_START
+from backend.app.simulation.openarm_v2.kinematics import OfficialArmKinematics
+from backend.app.simulation.openarm_v2.scene import resolved_scene_xml
+
+
+@dataclass
+class _StubMoveResult:
+    success: bool = True
+    error: str | None = None
+    position_error: float = 0.0
+    rotation_error: float = 0.0
+
+
+class _KinematicMockEnv:
+    """Fast MuJoCo-kinematic simulation stub for solver, transit, and closed-loop pour tests."""
+
+    def __init__(self, *, scene_profile: str = "cubes", initial_objects: dict[str, np.ndarray] | None = None):
+        import mujoco
+        from backend.app.simulation.openarm_v2.definition import ARM_JOINTS
+
+        self.scene_profile = scene_profile
+        self.timestep = 0.004
+        self._sim_time = 0.0
+        self.table_height = 1.006 if scene_profile == "wine" else 1.000
+        model = mujoco.MjModel.from_xml_string(resolved_scene_xml())
+        qpos0 = model.key_qpos[0].astype(float).copy()
+        self._kins = {
+            side: OfficialArmKinematics(model, qpos0, side) for side in ("left", "right")
+        }
+        self._homes = {
+            side: np.asarray(qpos0[self._kins[side]._positions], float).copy() for side in ("left", "right")
+        }
+        self._limits = {}
+        self._vel_limits = {}
+        for side in ("left", "right"):
+            jids = [mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, n) for n in ARM_JOINTS[side]]
+            self._limits[side] = model.jnt_range[jids].astype(float).copy()
+            self._vel_limits[side] = np.full(len(ARM_JOINTS[side]), 2.0, dtype=float)
+        self._q = {side: self._homes[side].copy() for side in ("left", "right")}
+        self._grippers = {"left": 0.7854, "right": -0.7854}
+        self._held: dict[str, str | None] = {"left": None, "right": None}
+        if initial_objects is not None:
+            self._objects = {k: (np.asarray(v, float).copy(), np.eye(3)) for k, v in initial_objects.items()}
+        elif scene_profile == "wine":
+            self._objects = {
+                "wine_bottle": (BOTTLE_START.copy(), np.eye(3)),
+                "wine_glass": (GLASS_START.copy(), np.eye(3)),
+            }
+        else:
+            self._objects = {
+                "red_cube": (np.array([0.46, 0.20, 1.022]), np.eye(3)),
+                "blue_cube": (np.array([0.46, -0.20, 1.022]), np.eye(3)),
+            }
+        self._zones = {
+            "blue_zone": np.array([0.46, -0.22, 1.002]),
+            "green_zone": np.array([0.46, 0.22, 1.002]),
+            "wine_glass": GLASS_START + np.array([0.0, 0.0, 0.143]),
+        }
+        # Mock fluid state for closed-loop pour tests
+        self._bottle_ml = 60.0
+        self._glass_ml = 0.0
+        self._spilled_ml = 0.0
+        self._in_flight_ml = 0.0
+
+    def arm_kinematics(self, arm: str):
+        return self._kins[arm]
+
+    def arm_qpos(self, arm: str) -> np.ndarray:
+        return self._q[arm].copy()
+
+    def home_arm_qpos(self, arm: str) -> np.ndarray:
+        return self._homes[arm].copy()
+
+    def arm_limits(self, arm: str) -> np.ndarray:
+        return self._limits[arm].copy()
+
+    def arm_velocity_limits(self, arm: str) -> np.ndarray:
+        return self._vel_limits[arm].copy()
+
+    def ee_pose(self, arm: str) -> tuple[np.ndarray, np.ndarray]:
+        pos, rot, _, _ = self._kins[arm].evaluate(self._q[arm])
+        return np.asarray(pos, float), np.asarray(rot, float)
+
+    def object_pose(self, name: str) -> tuple[np.ndarray, np.ndarray]:
+        p, r = self._objects[name]
+        return p.copy(), r.copy()
+
+    def object_bounds(self, name: str) -> np.ndarray:
+        p, _ = self._objects[name]
+        if name == "wine_bottle":
+            return np.stack([p - np.array([0.028, 0.028, 0.085]), p + np.array([0.028, 0.028, 0.125])])
+        if name == "wine_glass":
+            return np.stack([p - np.array([0.032, 0.032, 0.0]), p + np.array([0.032, 0.032, 0.143])])
+        half = np.array([0.022, 0.022, 0.022])
+        return np.stack([p - half, p + half])
+
+    def zone_position(self, name: str) -> np.ndarray:
+        return self._zones[name].copy()
+
+    def placement_region(self, name: str) -> dict:
+        return {"kind": "circle", "centre": self._zones[name].tolist(), "radius_m": 0.055}
+
+    def object_linear_speed(self, name: str) -> float:
+        return 0.0
+
+    def object_contacts(self, obj: str, arm: str | None = None) -> list[str]:
+        if arm is not None:
+            return [f"finger|{obj}"] if self._held.get(arm) == obj else []
+        for s in ("left", "right"):
+            if self._held.get(s) == obj:
+                return [f"{s}_finger|{obj}"]
+        return []
+
+    def pinch_established(self, obj: str, arm: str) -> bool:
+        return self._held.get(arm) == obj
+
+    def contact_names(self) -> list[str]:
+        return []
+
+    def configure_motion_response(self, speed: float) -> None:
+        pass
+
+    def set_arm(self, side: str, targets, velocities=None) -> None:
+        old_ee, old_rot = self.ee_pose(side)
+        self._q[side] = np.asarray(targets, float).copy()
+        new_ee, new_rot = self.ee_pose(side)
+        held = self._held.get(side)
+        if held is not None:
+            op, orot = self._objects[held]
+            rel_p = old_rot.T @ (op - old_ee)
+            rel_r = old_rot.T @ orot
+            self._objects[held] = (new_ee + new_rot @ rel_p, new_rot @ rel_r)
+
+    def _update_fluid(self, dt: float) -> None:
+        if self.scene_profile != "wine":
+            return
+        bp, br = self._objects["wine_bottle"]
+        tilt_rad = float(np.arccos(np.clip(br[2, 2], -1.0, 1.0)))
+        tilt_deg = float(np.rad2deg(tilt_rad))
+        # Realistic smooth flow onset above 74 deg
+        if tilt_deg > 74.0 and self._bottle_ml > 0.0:
+            rate = min(8.0, 0.38 * (tilt_deg - 74.0))
+            out = min(self._bottle_ml, rate * dt)
+            self._bottle_ml -= out
+            self._in_flight_ml += out
+        # Droplets in flight settle into glass if mouth is near rim
+        if self._in_flight_ml > 0.0:
+            land = min(self._in_flight_ml, max(0.05, 6.0 * dt))
+            self._in_flight_ml -= land
+            mouth_w = bp + br @ BOTTLE_MOUTH
+            rim = self._zones["wine_glass"]
+            if np.linalg.norm(mouth_w[:2] - rim[:2]) < 0.095:
+                self._glass_ml += land
+            else:
+                self._spilled_ml += land
+
+    def step(self, steps: int = 1) -> None:
+        dt = steps * self.timestep
+        self._sim_time += dt
+        self._update_fluid(dt)
+
+    def fluid_state(self) -> dict:
+        return {
+            "solver": "SPH",
+            "pressure_solver": "WCSPH",
+            "particle_count": 3600,
+            "initial_ml": 60.0,
+            "ml_per_particle": 60.0 / 3600.0,
+            "bottle_ml": self._bottle_ml,
+            "glass_ml": self._glass_ml,
+            "spilled_ml": self._spilled_ml,
+            "in_flight_ml": self._in_flight_ml,
+            "finite": True,
+        }
+
+    def frame(self) -> Frame:
+        return Frame(
+            sim_time=self._sim_time,
+            qpos=[],
+            objects={k: v[0].tolist() for k, v in self._objects.items()},
+            zones={k: v.tolist() for k, v in self._zones.items()},
+            ee={s: self.ee_pose(s)[0].tolist() for s in ("left", "right")},
+            grippers=dict(self._grippers),
+            contacts=[],
+            fluid=self.fluid_state() if self.scene_profile == "wine" else None,
+            scene_profile=self.scene_profile,
+        )
+
+
+class _StubController:
+    motion_speed = 1.0
+
+    def __init__(self, env: _KinematicMockEnv):
+        self.env = env
+        self.cancelled = False
+        self.should_stop = None
+
+    def stop_requested(self) -> bool:
+        return bool(self.cancelled or (self.should_stop and self.should_stop()))
+
+    def wait_gripper(self, arm: str, close: bool, timeout: float = 0.5):
+        self.env._grippers[arm] = 0.0 if close else (0.7854 if arm == "left" else -0.7854)
+        if not close:
+            self.env._held[arm] = None
+        else:
+            ee, rot = self.env.ee_pose(arm)
+            for name, (pos, _) in self.env._objects.items():
+                if np.linalg.norm(pos - ee) < 0.25:
+                    self.env._held[arm] = name
+                    break
+        self.env.step(10)
+        return _StubMoveResult(success=True)
+
+    def set_gripper(self, arm: str, close: bool):
+        self.env._grippers[arm] = 0.0 if close else (0.7854 if arm == "left" else -0.7854)
+
+    def move_to_site(
+        self,
+        arm: str,
+        target_position,
+        target_rotation,
+        *,
+        planned_joints=None,
+        duration: float = 0.5,
+        scale_speed: bool = True,
+        trajectory_speed: float = 1.0,
+        phase: str = "",
+        on_sample=None,
+    ):
+        if planned_joints is not None and len(planned_joints) >= 2:
+            steps = max(2, int(round(duration / self.env.timestep)))
+            # Sub-step along route so fluid flow & guards run continuously
+            chunks = 4
+            for i in range(1, chunks + 1):
+                frac = i / chunks
+                idx = min(len(planned_joints) - 2, int(frac * (len(planned_joints) - 1)))
+                local_f = frac * (len(planned_joints) - 1) - idx
+                q = (1.0 - local_f) * np.asarray(planned_joints[idx]) + local_f * np.asarray(planned_joints[idx + 1])
+                self.env.set_arm(arm, q)
+                self.env.step(max(1, steps // chunks))
+                if on_sample is not None:
+                    on_sample()
+        return _StubMoveResult(success=True)
+
+
+def test_solve_minimal_ik_q_now_and_free_z_rot():
+    env = _KinematicMockEnv()
+    ctrl = _StubController(env)
+    # Perturb left arm slightly away from home so q_now != home
+    q_pert = env.home_arm_qpos("left") + np.array([0.15, -0.10, 0.20, 0.10, -0.15, 0.10, -0.25])
+    env.set_arm("left", q_pert)
+    ee_now, rot_now = env.ee_pose("left")
+
+    # Small translation + 60-deg Z rotation: with free_z_rot=True, wrist doesn't need to twist 60 deg!
+    target_pos = ee_now + np.array([0.03, -0.02, 0.02])
+    twisted_rot = Rotation.from_euler("z", 60.0, degrees=True).as_matrix() @ rot_now
+
+    sol_fixed = solve_minimal_ik(env, ctrl, "left", target_pos, twisted_rot, q_now=q_pert, free_z_rot=False)
+    sol_free = solve_minimal_ik(env, ctrl, "left", target_pos, twisted_rot, q_now=q_pert, free_z_rot=True)
+
+    assert sol_fixed is not None
+    assert sol_free is not None
+    assert sol_free.effort_l1 < sol_fixed.effort_l1
+    assert abs(sol_free.yaw_deg - (-60.0)) <= 15.1
+
+
+def test_plan_minimal_transit_clear_vs_blocked_external_object():
+    env = _KinematicMockEnv(scene_profile="wine")
+    ctrl = _StubController(env)
+    q_start = env.home_arm_qpos("left")
+    ee_start, rot_start = env.ee_pose("left")
+
+    # Near translation well away from bottle/glass -> should stay a 2-point direct spline
+    sol_near = solve_minimal_ik(env, ctrl, "left", ee_start + np.array([0.0, 0.0, 0.08]), rot_start, q_now=q_start)
+    assert sol_near is not None
+    route_clear, _ = plan_minimal_transit(env, ctrl, "left", sol_near.q, q_start=q_start)
+    assert route_clear is not None
+    assert len(route_clear) == 2
+
+    # External AABB check must flag a straight line passing directly through wine_bottle
+    sol_through = solve_minimal_ik(
+        env,
+        ctrl,
+        "left",
+        BOTTLE_START + np.array([0.0, 0.0, 0.16]),
+        rot_start,
+        q_now=q_start,
+    )
+    assert sol_through is not None
+    sol_side_a = solve_minimal_ik(
+        env, ctrl, "left", BOTTLE_START + np.array([-0.08, -0.06, 0.16]), rot_start, q_now=q_start
+    )
+    sol_side_b = solve_minimal_ik(
+        env, ctrl, "left", BOTTLE_START + np.array([0.08, 0.06, 0.16]), rot_start, q_now=q_start
+    )
+    if sol_side_a is not None and sol_side_b is not None:
+        is_clr, _ = path_is_clear_generic(env, "left", [sol_side_a.q, sol_side_b.q], min_clearance_m=0.020)
+        assert not is_clr
+
+
+def test_plan_minimal_handover_anchors_to_q_now():
+    env = _KinematicMockEnv()
+    ctrl = _StubController(env)
+    # Place red_cube held by left arm near left workspace
+    ee_l, rot_l = env.ee_pose("left")
+    env._held["left"] = "red_cube"
+    env._objects["red_cube"] = (ee_l + rot_l @ np.array([-0.0066, 0.0, -0.1634]), np.eye(3))
+    plan = plan_minimal_handover(
+        env, ctrl, "left", "red_cube", destination_hint=np.array([0.46, -0.22, 1.002])
+    )
+    assert plan is not None
+    assert plan.coupled_residual <= 0.004
+    assert plan.total_joint_l1 < 12.0
+    unweighted_l1 = float(
+        np.sum(np.abs(plan.donor_q - env.arm_qpos("left")))
+        + np.sum(np.abs(plan.receiver_q_standoff - env.arm_qpos("right")))
+        + np.sum(np.abs(plan.receiver_q_pinch - plan.receiver_q_standoff))
+    )
+    assert unweighted_l1 < 10.0
+
+
+def test_plan_minimal_safe_retreat_skips_unnecessary_home_swing():
+    env = _KinematicMockEnv()
+    ctrl = _StubController(env)
+    # Pose right arm slightly offset from home, already well clear of both cubes
+    q_offset = env.home_arm_qpos("right") + np.array([0.1, 0.1, -0.1, 0.1, 0.0, 0.0, 0.0])
+    env.set_arm("right", q_offset)
+    route, effort, mode = plan_minimal_safe_retreat(env, ctrl, "right", min_clearance_m=0.040)
+    assert mode == "already_clear"
+    assert effort == 0.0
+    assert np.allclose(route[-1], q_offset)
+
+
+def test_body_executor_closed_loop_pour_mock_fluid():
+    env = _KinematicMockEnv(scene_profile="wine")
+    ctrl = _StubController(env)
+    body = BodyExecutor(env, ctrl)
+
+    # Simulate holding wine_bottle at BOTTLE_START
+    ee_l, rot_l = env.ee_pose("left")
+    # Put left EE near bottle neck in upright grasp orientation so IK along pour stays comfortable
+    q_grasp = solve_minimal_ik(
+        env,
+        ctrl,
+        "left",
+        BOTTLE_START + np.array([0.0, 0.0, 0.12]) - rot_l @ np.array([-0.0066, 0.0, -0.1634]),
+        np.array([[0.0, 0.0, -1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]], dtype=float),
+        q_now=env.home_arm_qpos("left"),
+        free_z_rot=True,
+    )
+    assert q_grasp is not None
+    env.set_arm("left", q_grasp.q)
+    env._held["left"] = "wine_bottle"
+
+    res = body.transport_constrained(
+        "left",
+        "wine_bottle",
+        PourConstraint(target_vessel="wine_glass", target_volume_ml=20.0, max_spill_ml=0.1, upright_return=True),
+    )
+    assert res["poured_ml"] == pytest.approx(20.0, abs=5.0)
+    assert res["spilled_ml"] <= 0.1
+    assert res["bottle_released"] is True
+    assert min(row["vessel_clearance_mm"] for row in res["fluid_trace"] if "vessel_clearance_mm" in row) >= 0.0
+
+
+def test_brain_compiles_unknown_wine_grass_instruction_and_contract():
+    state = {
+        "sim_time": 0.0,
+        "objects": [
+            {"id": "wine_bottle", "position": BOTTLE_START.tolist(), "type": "bottle"},
+            {"id": "wine_glass", "position": GLASS_START.tolist(), "type": "glass"},
+        ],
+        "targets": [{"id": "wine_glass", "position": (GLASS_START + np.array([0.0, 0.0, 0.143])).tolist()}],
+        "robot": {
+            "available_arms": ["left", "right"],
+            "left_arm": {"held_object": None},
+            "right_arm": {"held_object": None},
+        },
+    }
+    compiled = Brain.compile_instruction("wineをgrassにこぼさずにきれいに注ぐ", state)
+    assert compiled is not None
+    program, goals, assumptions = compiled
+    assert len(goals) == 1
+    assert goals[0].kind == "pour"
+    assert goals[0].obj == "wine_bottle"
+    assert goals[0].target == "wine_glass"
+    assert goals[0].max_spill_ml <= 0.1
+    assert any("grass" in a for a in assumptions)
+
+    plan = Brain.build_agent_plan("wineをgrassにこぼさずにきれいに注ぐ", program, state, goals, assumptions=assumptions)
+    source = requested_program(plan)
+    contract = TaskContract.freeze("wineをgrassにこぼさずにきれいに注ぐ", plan, source)
+    assert plan.planning_evidence["body_architecture"] is True
+    assert len(Brain.deserialize_goals(plan.planning_evidence["body_goal_specs"])) == 1
+    assert len(contract.checks()) == 1
+
+
+def test_brain_collapses_pick_handover_place_with_free_z_rot():
+    state = {
+        "objects": [
+            {"id": "red_cube", "position": [0.46, 0.22, 1.022], "type": "cube"},
+            {"id": "blue_cube", "position": [0.46, -0.22, 1.022], "type": "cube"},
+        ],
+        "targets": [
+            {"id": "blue_zone", "position": [0.46, -0.22, 1.002]},
+            {"id": "green_zone", "position": [0.46, 0.22, 1.002]},
+        ],
+        "robot": {
+            "available_arms": ["left", "right"],
+            "left_arm": {"held_object": None},
+            "right_arm": {"held_object": None},
+        },
+    }
+    prog = TaskProgram(
+        actions=[
+            TaskAction(op="pick", object="red_cube"),
+            TaskAction(op="place", object="red_cube", target="blue_zone"),
+            TaskAction(op="pick", object="blue_cube"),
+            TaskAction(op="place", object="blue_cube", target="green_zone"),
+        ]
+    )
+    goals = Brain.goals_from_program(prog, state, instruction="赤を青に置いて、青を緑に置いて")
+    assert len(goals) == 2
+    assert goals[0].kind == "place"
+    assert goals[0].obj == "red_cube"
+    assert goals[0].target == "blue_zone"
+    assert goals[0].freedom.free_z_rot is True
+    assert goals[0].arm is None
+
+
+def test_fluid_pour_model_hydrostatics_ballistics_and_slosh():
+    bottle = VesselProfile.wine_bottle(particle_size=0.0035)
+    model = FluidPourModel(bottle, target_inner_radius_m=0.019)
+
+    # Full bottle must spill at a shallower tilt than a nearly empty bottle
+    onset_full = model.spillover_onset_angle_deg(150.0)
+    onset_mid = model.spillover_onset_angle_deg(42.26)
+    onset_low = model.spillover_onset_angle_deg(20.0)
+    assert 60.0 < onset_full < onset_mid < onset_low < 120.0
+
+    # Below onset -> zero hydrostatic head & zero exit speed; above onset -> positive flow & carry
+    below = model.predict_jet_carry(onset_mid - 3.0, 42.26, 0.024)
+    above = model.predict_jet_carry(onset_mid + 8.0, 42.26, 0.024)
+    assert below.head_m == 0.0 and below.exit_speed_m_s == 0.0 and below.est_flow_ml_s == 0.0
+    assert above.head_m > 0.004 and above.exit_speed_m_s > 0.2 and above.est_flow_ml_s > 2.0
+    assert 0.005 < above.jet_carry_m < 0.035
+
+    # Mouth aiming offset must vary smoothly across onset (no discontinuous jump) and stay inside glass radius
+    offsets = [model.recommended_mouth_offset_xy(a, 42.26, 0.024) for a in np.linspace(0.0, onset_mid + 12.0, 40)]
+    assert offsets[0] > model.target_inner_radius_m + bottle.outer_radius
+    assert all(abs(offsets[i + 1] - offsets[i]) < 0.015 for i in range(len(offsets) - 1))
+    assert 0.002 <= offsets[-1] <= 0.65 * model.target_inner_radius_m
+
+    max_omega, max_alpha = model.slosh_angular_limits()
+    assert 10.0 <= max_omega <= 45.0
+    assert 30.0 <= max_alpha <= 150.0
+
+    # Generic unseen cylindrical pitcher built strictly from AABB bounds
+    generic = VesselProfile.from_bounds(
+        lower=[0.40, 0.20, 1.00],
+        upper=[0.48, 0.28, 1.16],
+        origin=[0.44, 0.24, 1.06],
+    )
+    gen_model = FluidPourModel(generic, target_inner_radius_m=0.030)
+    assert gen_model.total_cavity_ml > 200.0
+    assert 50.0 < gen_model.spillover_onset_angle_deg(120.0) < 100.0
+
+
+def test_path_is_clear_generic_strict_when_exit_disabled_and_at_destination():
+    env = _KinematicMockEnv(scene_profile="wine")
+    home_l = env.home_arm_qpos("left")
+    # Left model_home has ~23.8 mm clearance from wine_bottle: must fail 40 mm, pass 15 mm
+    clr_40, gap_40 = path_is_clear_generic(env, "left", [home_l, home_l], min_clearance_m=0.040, allow_clearance_exit=False)
+    assert not clr_40 and gap_40 < 0.040
+
+    q_far = home_l + np.array([0.0, -0.3, 0.0, 0.0, 0.0, 0.0, 0.0])
+    clr_dest_40, _ = path_is_clear_generic(env, "left", [q_far, home_l], min_clearance_m=0.040, allow_clearance_exit=True)
+    assert not clr_dest_40
+
+    clr_15, gap_15 = path_is_clear_generic(env, "left", [home_l, home_l], min_clearance_m=0.015, allow_clearance_exit=False)
+    assert clr_15 and gap_15 >= 0.015
+
+
+def test_plan_minimal_safe_retreat_wine_and_blocked_park_above_home():
+    # 1) In wine scene, prefer_home=True returns cleanly to model_home even from a clear perturbed pose
+    env_wine = _KinematicMockEnv(scene_profile="wine")
+    ctrl_wine = _StubController(env_wine)
+    home_l = env_wine.home_arm_qpos("left")
+    _, rot_h = env_wine.arm_kinematics("left").evaluate(home_l)[:2]
+    sol_pert = solve_minimal_ik(
+        env_wine, ctrl_wine, "left", np.array([0.42, 0.05, 1.24]), rot_h, q_now=home_l, free_z_rot=False
+    )
+    assert sol_pert is not None
+    env_wine.set_arm("left", sol_pert.q)
+    route, _, mode = plan_minimal_safe_retreat(env_wine, ctrl_wine, "left", prefer_home=True)
+    assert mode in {"model_home", "transit_home"}
+    assert np.allclose(route[-1], home_l)
+
+    # 2) When model_home itself is blocked (stacked cube under home), park upright above home (no wrist twist)
+    env_blk = _KinematicMockEnv(
+        initial_objects={
+            "red_cube": np.array([0.44, 0.15, 1.031]),
+            "blue_cube": np.array([0.44, 0.15, 1.083]),
+        }
+    )
+    ctrl_blk = _StubController(env_blk)
+    home_blk = env_blk.home_arm_qpos("left")
+    _, rot_blk = env_blk.arm_kinematics("left").evaluate(home_blk)[:2]
+    sol_blk_start = solve_minimal_ik(
+        env_blk, ctrl_blk, "left", np.array([0.44, 0.24, 1.24]), rot_blk, q_now=home_blk, free_z_rot=False
+    )
+    assert sol_blk_start is not None
+    env_blk.set_arm("left", sol_blk_start.q)
+    route_blk, _, mode_blk = plan_minimal_safe_retreat(env_blk, ctrl_blk, "left", prefer_home=True)
+    assert mode_blk.startswith("park_above_home_")
+    _, home_rot = env_blk.arm_kinematics("left").evaluate(env_blk.home_arm_qpos("left"))[:2]
+    _, end_rot = env_blk.arm_kinematics("left").evaluate(route_blk[-1])[:2]
+    # Upright rotation matches model_home orientation cleanly
+    assert np.linalg.norm(end_rot - home_rot) < 0.05
+
+
+def test_brain_compiles_home_instruction_and_arm_scope():
+    from backend.app.planning.language_fallback import parse_fallback
+
+    state = {
+        "objects": [{"id": "red_cube", "position": [0.46, 0.20, 1.022], "type": "cube"}],
+        "targets": [{"id": "blue_zone", "position": [0.46, -0.22, 1.002]}],
+        "robot": {"available_arms": ["left", "right"], "left_arm": {"held_object": None}, "right_arm": {"held_object": None}},
+    }
+    prog_all = parse_fallback("ホームに戻って", state)
+    assert prog_all.actions[0].op == "home" and prog_all.actions[0].arm is None
+    goals_all = Brain.goals_from_program(prog_all, state, instruction="ホームに戻って", explicit_arms=set())
+    assert len(goals_all) == 1 and goals_all[0].kind == "safe_retreat" and goals_all[0].arm is None
+
+    prog_left = parse_fallback("左腕をホームに戻して", state)
+    assert prog_left.actions[0].op == "home" and prog_left.actions[0].arm == "left"
+    goals_left = Brain.goals_from_program(prog_left, state, instruction="左腕をホームに戻して", explicit_arms={"left"})
+    assert len(goals_left) == 1 and goals_left[0].kind == "safe_retreat" and goals_left[0].arm == "left"
+
+
+def test_plan_minimal_safe_retreat_two_stage_around_tall_bottle():
+    env = _KinematicMockEnv(scene_profile="wine")
+    orig_bounds = env.object_bounds
+
+    def _tall_wine_bounds(name: str) -> np.ndarray:
+        if name == "wine_bottle":
+            p = env.object_pose("wine_bottle")[0]
+            return np.array([[p[0] - 0.027, p[1] - 0.027, 1.006], [p[0] + 0.027, p[1] + 0.027, 1.216]])
+        return orig_bounds(name)
+
+    env.object_bounds = _tall_wine_bounds  # type: ignore[method-assign]
+    ctrl = _StubController(env)
+    home_l = env.home_arm_qpos("left")
+    rot_start = np.array([
+        [0.1190, -0.0474, -0.9918],
+        [0.0530, 0.9977, -0.0413],
+        [0.9915, -0.0477, 0.1213],
+    ])
+    sol_start = solve_minimal_ik(
+        env, ctrl, "left", np.array([0.2538, 0.2652, 1.2380]), rot_start, q_now=home_l, free_z_rot=False
+    )
+    assert sol_start is not None
+    env.set_arm("left", sol_start.q)
+    route, _, mode = plan_minimal_safe_retreat(env, ctrl, "left", prefer_home=True)
+    assert mode == "transit_home"
+    assert len(route) >= 3
+    assert np.allclose(route[-1], home_l)
+    clear, _ = path_is_clear_generic(env, "left", route, min_clearance_m=0.015, allow_clearance_exit=True)
+    assert clear
+
+
+def test_brain_pour_capacity_selection_and_bounds():
+    from backend.app.simulation.genesis_backend.wine import BOTTLE_START, GLASS_START, glass_capacity_metrics
+
+    state = {
+        "sim_time": 0.0,
+        "objects": [
+            {"id": "wine_bottle", "position": BOTTLE_START.tolist(), "type": "bottle"},
+            {"id": "wine_glass", "position": GLASS_START.tolist(), "type": "glass"},
+        ],
+        "targets": [{"id": "wine_glass", "position": (GLASS_START + np.array([0.0, 0.0, 0.143])).tolist()}],
+        "robot": {
+            "available_arms": ["left", "right"],
+            "left_arm": {"held_object": None},
+            "right_arm": {"held_object": None},
+        },
+        "fluid": {"bottle_ml": 42.26, "glass_ml": 0.0, **glass_capacity_metrics(0.0, 42.26)},
+    }
+    compiled = Brain.compile_instruction("wineをgrassにこぼさずにきれいに注ぐ", state)
+    assert compiled is not None
+    _, goals, _ = compiled
+    assert len(goals) == 1 and goals[0].kind == "pour"
+    assert goals[0].volume_ml == pytest.approx(37.0)
+
+    # Explicit out-of-reserve amount must fail closed rather than falling back to default
+    assert Brain.compile_instruction("wineをgrassに80ml注ぐ", state) is None
+    assert Brain.compile_instruction("wineをgrassに200ml注ぐ", state) is None
+
+
+def test_plan_minimal_handover_upright_only_keeps_cube_flat():
+    env = _KinematicMockEnv()
+    ctrl = _StubController(env)
+    ee_r, rot_r = env.ee_pose("right")
+    env._held["right"] = "blue_cube"
+    env._objects["blue_cube"] = (ee_r + rot_r @ np.array([-0.0066, 0.0, -0.1634]), np.eye(3))
+    plan = plan_minimal_handover(
+        env,
+        ctrl,
+        "right",
+        "blue_cube",
+        destination_hint=np.array([0.46, 0.20, 1.07]),
+        upright_only=True,
+    )
+    assert plan is not None
+    env.set_arm("right", plan.donor_q)
+    _, cube_rot_at_handover = env.object_pose("blue_cube")
+    up_alignment = float(np.max(np.abs(cube_rot_at_handover[2, :])))
+    assert up_alignment > np.cos(np.deg2rad(10.0))
+
+
+def test_transport_place_levels_tilted_cube_and_descends_vertically_on_stack():
+    from backend.app.body.contracts import PlaceConstraint, PoseFreedom
+
+    env = _KinematicMockEnv(
+        initial_objects={
+            "red_cube": np.array([0.46, 0.20, 1.022]),
+            "blue_cube": np.array([0.40, 0.26, 1.12]),
+        }
+    )
+
+    def _rot_aware_bounds(name: str) -> np.ndarray:
+        p, r = env.object_pose(name)
+        half = np.abs(r) @ np.array([0.022, 0.022, 0.022])
+        return np.stack([p - half, p + half])
+
+    env.object_bounds = _rot_aware_bounds  # type: ignore[method-assign]
+    phases: list[tuple[str, np.ndarray]] = []
+
+    class _TrackingCtrl(_StubController):
+        def move_to_site(self, arm, target_position, target_rotation, *, planned_joints=None, phase="", **kwargs):
+            res = super().move_to_site(
+                arm, target_position, target_rotation, planned_joints=planned_joints, phase=phase, **kwargs
+            )
+            phases.append((phase, env.object_pose("blue_cube")[0].copy()))
+            return res
+
+    ctrl = _TrackingCtrl(env)
+    body = BodyExecutor(env, ctrl)
+
+    # Pose left arm tilted by 28 deg around X while holding blue_cube
+    q_home = env.home_arm_qpos("left")
+    _, rot_h = env.arm_kinematics("left").evaluate(q_home)[:2]
+    tilted_rot = Rotation.from_euler("x", 28.0, degrees=True).as_matrix() @ rot_h
+    sol_tilt = solve_minimal_ik(
+        env,
+        ctrl,
+        "left",
+        np.array([0.40, 0.26, 1.12]),
+        tilted_rot,
+        q_now=q_home,
+        free_z_rot=False,
+        pos_offset_in_rot=np.array([-0.0066, 0.0, -0.1634]),
+        obj_center=np.array([0.40, 0.26, 1.12]),
+    )
+    assert sol_tilt is not None
+    env.set_arm("left", sol_tilt.q)
+    ee_l, rot_l = env.ee_pose("left")
+    cube_pos = ee_l + rot_l @ np.array([-0.0066, 0.0, -0.1634])
+    cube_rot_tilted = Rotation.from_euler("x", 28.0, degrees=True).as_matrix()
+    env._objects["blue_cube"] = (cube_pos, cube_rot_tilted)
+    env._held["left"] = "blue_cube"
+
+    res = body.transport_constrained(
+        "left",
+        "blue_cube",
+        PlaceConstraint(target="red_cube", relation="on", freedom=PoseFreedom(free_z_rot=True, upright_only=True)),
+    )
+    final_pos, final_rot = env.object_pose("blue_cube")
+    assert float(np.max(np.abs(final_rot[2, :]))) > np.cos(np.deg2rad(5.0))
+    assert np.linalg.norm(final_pos[:2] - np.array([0.46, 0.20])) < 0.005
+    # Must settle at flat stacked height (red_cube top 1.044 + flat half 0.022 + 0.003 = 1.069), not inflated ~1.078
+    assert res["desired"][2] == pytest.approx(1.069, abs=0.003)
+    assert any(p == "carry_level" for p, _ in phases)
+    assert any(p == "carry_descend" for p, _ in phases)
+    carry_pos = next(pos for p, pos in phases if p == "carry")
+    descend_pos = next(pos for p, pos in phases if p == "carry_descend")
+    assert carry_pos[2] - descend_pos[2] >= 0.030
+    assert np.linalg.norm(carry_pos[:2] - descend_pos[:2]) < 0.004
+
+
+def test_release_contact_keeps_orientation_and_approach_unavailable_recoverable():
+    from backend.app.agent.task_agent import RECOVERABLE
+
+    assert "APPROACH_PATH_UNAVAILABLE" in RECOVERABLE
+
+    env = _KinematicMockEnv()
+    ctrl = _StubController(env)
+    body = BodyExecutor(env, ctrl)
+    q_h = env.home_arm_qpos("left")
+    _, rot_before = env.ee_pose("left")
+    env.set_arm("left", q_h)
+    body.release_contact("left", None, retreat_dist_m=0.05)
+    _, rot_after = env.ee_pose("left")
+    rot_err = float(np.arccos(np.clip((np.trace(rot_before.T @ rot_after) - 1.0) * 0.5, -1.0, 1.0)))
+    assert np.rad2deg(rot_err) < 2.5
+
+
+def test_fluid_pour_model_onset_lut_matches_exact_bisection():
+    bottle = VesselProfile.wine_bottle(particle_size=0.0035)
+    model = FluidPourModel(bottle, target_inner_radius_m=0.019)
+
+    volumes = [5.0, 12.0, 20.0, 30.0, 42.26, 80.0, 140.0]
+    onsets = [model.spillover_onset_angle_deg(v) for v in volumes]
+    # Monotonically non-increasing with volume
+    assert all(onsets[i] >= onsets[i + 1] - 1e-6 for i in range(len(onsets) - 1))
+
+    for vol, onset_lut in zip(volumes, onsets):
+        lo, hi = 0.0, 160.0
+        for _ in range(28):
+            mid = 0.5 * (lo + hi)
+            if model.hydrostatic_head_m(mid, vol) > 1e-5:
+                hi = mid
+            else:
+                lo = mid
+        onset_exact = 0.5 * (lo + hi)
+        assert abs(onset_lut - onset_exact) < 0.6, f"vol={vol}: lut={onset_lut:.3f} vs exact={onset_exact:.3f}"
+
+
+def test_wait_gripper_early_exits_on_settle_and_handles_minimal_mock():
+    from backend.app.control.motion import OpenArmV2Controller
+
+    class _SettlingEnv:
+        timestep = 0.003
+
+        def __init__(self):
+            self.steps = 0
+            self.pos = 0.044
+            self.target = 0.044
+
+        def gripper_target(self, side, closed):
+            return 0.0 if closed else 0.044
+
+        def set_gripper(self, side, value):
+            self.target = float(value)
+
+        def gripper_position(self, side):
+            return self.pos
+
+        def step(self, count=1):
+            self.steps += count
+            # Converge quickly toward target
+            self.pos += (self.target - self.pos) * min(1.0, 0.35 * count)
+
+    env = _SettlingEnv()
+    ctrl = OpenArmV2Controller(env, motion_speed=1.0, configure_motors=False)
+    res_close = ctrl.wait_gripper("left", closed=True, seconds=0.65)
+    assert res_close.success
+    assert env.steps * env.timestep >= 0.18
+    assert env.steps * env.timestep < 0.40  # exited early instead of idling full 0.65 s
+
+    steps_before_open = env.steps
+    res_open = ctrl.wait_gripper("left", closed=False, seconds=0.65)
+    assert res_open.success
+    open_elapsed = (env.steps - steps_before_open) * env.timestep
+    assert open_elapsed >= 0.04 and open_elapsed < 0.25
+
+    class _MinimalMockEnv:
+        timestep = 0.003
+
+        def __init__(self):
+            self.steps = 0
+
+        def gripper_target(self, side, closed):
+            return 0.0 if closed else 0.044
+
+        def set_gripper(self, side, value):
+            pass
+
+        def step(self, count=1):
+            self.steps += count
+
+    minimal = _MinimalMockEnv()
+    ctrl_min = OpenArmV2Controller(minimal, motion_speed=1.0, configure_motors=False)
+    assert ctrl_min.wait_gripper("left", closed=True, seconds=0.15).success
+    assert minimal.steps == int(0.15 / minimal.timestep)
+
+
+

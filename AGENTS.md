@@ -16,3 +16,14 @@
   finger-object contacts and from the object following the gripper, and success is never faked by
   writing the object's pose (the only object pose writes are scene reset and setup).
 - Only report features as verified after running the relevant checks.
+- Estimate CPU physics checks from the measured post-optimization configuration, not the engine name.
+  On this Linux host (2026-11-12), the 29 Genesis-fixture tests for the official cubes scene passed
+  with one CPU thread and a 2 GiB cgroup cap; measured cgroup peak was 1.87 GiB. Only the camera and
+  visual-only meshes were disabled, with collision geometry/inertial metadata checked unchanged.
+  Do not assume a 4 GiB/heavy requirement for that configuration. This is not a budget for rendering,
+  GPU work, other models or larger runs: refresh the resource gate and measure their own footprint.
+- Brain/Body separation (`backend/app/body/`): the planner/Brain specifies semantic targets, pose freedoms
+  (e.g., `free_z_rot`), and safety/fluid constraints rather than hardcoded waypoint recipes or fixed angle
+  tables; the Body/Cerebellum solves minimum-effort `q_now`-anchored trajectories and closed-loop
+  contact/fluid servos while keeping Genesis physical-contact truth and verification intact.
+

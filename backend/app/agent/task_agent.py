@@ -26,7 +26,7 @@ RECOVERABLE = {'IK_FAILURE','GRASP_FAILED','COLLISION_PATH','MOTION_BLOCKED','HO
                'GOAL_NOT_SATISFIED','INVALID_PLAN','HANDOVER_FAILED','PARK_COLLISION','GRASP_LOST','GRASP_SLIP',
                'HANDOVER_UNREACHABLE','HANDOVER_APPROACH_COLLISION','HANDOVER_NO_RECEIVER_PINCH',
                'HANDOVER_DONOR_CONTACT','HANDOVER_LOST','HAND_CONTACT',
-               'APPROACH_COLLISION','CARRY_COLLISION',
+               'APPROACH_COLLISION','CARRY_COLLISION','APPROACH_PATH_UNAVAILABLE',
                'THROW_SPEED_NOT_REACHED',
                'THROW_FAILED'}
 #: Operations a task may retry from the observed scene. All table-safe and re-derivable from world state. The
@@ -135,6 +135,102 @@ def _switch_plan_arm(plan, old_arm: str, new_arm: str) -> None:
             step.receiver = new_arm
 
 
+def _run_preflight_safe(executor, plan_or_program) -> dict:
+    try:
+        from backend.app.planning.preflight import run_preflight
+        payload = plan_or_program.model_dump() if hasattr(plan_or_program, 'model_dump') else plan_or_program
+        return run_preflight(getattr(executor, 'env', None),
+                             getattr(executor, 'controller', None), payload)
+    except Exception as error:
+        return {'available': False, 'reason': f'{type(error).__name__}: {error}'}
+
+
+def _copy_plan_metadata(target, base_plan, *, keep_requested: bool = True, extra_evidence: dict | None = None):
+    if base_plan is None:
+        if extra_evidence:
+            target.planning_evidence = {**(target.planning_evidence or {}), **extra_evidence}
+        return target
+    from backend.app.planning.agent_planner import PROVENANCE_FIELDS
+    for field in PROVENANCE_FIELDS:
+        if hasattr(base_plan, field):
+            setattr(target, field, deepcopy(getattr(base_plan, field)))
+    for field in ('raw_response', 'planning_latency', 'memory_used', 'memory_decision'):
+        if hasattr(base_plan, field):
+            setattr(target, field, deepcopy(getattr(base_plan, field)))
+    prev_ev = deepcopy(getattr(base_plan, 'planning_evidence', None) or {})
+    new_ev = deepcopy(getattr(target, 'planning_evidence', None) or {})
+    if keep_requested and 'requested_program' in prev_ev:
+        new_ev['requested_program'] = prev_ev['requested_program']
+    merged_ev = {**prev_ev, **new_ev, **(extra_evidence or {})}
+    if 'arm_choice' in prev_ev and 'arm_choice' in (extra_evidence or {}):
+        merged_ev['arm_choice'] = [*prev_ev['arm_choice'], *extra_evidence['arm_choice']]
+    target.planning_evidence = merged_ev
+    seen = set(target.assumptions)
+    target.assumptions = list(target.assumptions) + [
+        a for a in (getattr(base_plan, 'assumptions', None) or []) if a not in seen
+    ]
+    return target
+
+
+def _resolve_and_compile(
+    executor,
+    program: TaskProgram,
+    state: dict,
+    instruction: str,
+    *,
+    explicit_arms: set[str] | None = None,
+    preflight: dict | None = None,
+    base_plan=None,
+    compile_unconditionally: bool = False,
+    handover_grasp_offset_x: float = -.015,
+    exclude_meetings: tuple[str, ...] | list[str] = (),
+    excluded_pairs: set[tuple[str, str, str]] | None = None,
+):
+    """Compile `program` in `state` with joint pick/place arm + handover resolution."""
+    from backend.app.planning.task_program import resolve_program_arms
+
+    compiled = base_plan
+    if compile_unconditionally:
+        compiled = compile_prepared_program(
+            program,
+            state,
+            handover_grasp_offset_x=handover_grasp_offset_x,
+            exclude_meetings=exclude_meetings,
+        )
+        if preflight is None:
+            preflight = _run_preflight_safe(executor, compiled)
+    elif preflight is None:
+        preflight = _run_preflight_safe(executor, compiled if compiled is not None else program.model_dump())
+
+    resolved, acquire_arms, choices = resolve_program_arms(
+        program,
+        state,
+        preflight,
+        instruction=instruction,
+        explicit_arms=explicit_arms,
+        excluded_pairs=excluded_pairs,
+    )
+    if choices or acquire_arms:
+        recompiled = compile_prepared_program(
+            resolved,
+            state,
+            acquire_arms=acquire_arms or None,
+            handover_grasp_offset_x=handover_grasp_offset_x,
+            exclude_meetings=exclude_meetings,
+        )
+        refreshed = _run_preflight_safe(executor, recompiled)
+        _copy_plan_metadata(
+            recompiled,
+            compiled,
+            keep_requested=(base_plan is not None and not compile_unconditionally),
+            extra_evidence={'arm_choice': choices, 'preflight': refreshed},
+        )
+        return recompiled, choices, refreshed
+    if compiled is not None and preflight is not None:
+        compiled.planning_evidence = {**(compiled.planning_evidence or {}), 'preflight': preflight}
+    return compiled, [], preflight
+
+
 class TaskAgent:
     def __init__(self, executor, planner, *, plan_call=None, recovery_call=None, max_attempts=4, max_resets=1,
                  mechanism_reviewer=None):
@@ -159,6 +255,9 @@ class TaskAgent:
         staging_used=False
         replan_used=False
         alternate_used=False
+        excluded_handover_meetings: set[str] = set()
+        handover_grasp_offset_x: float = -.015
+        excluded_arm_pairs: set[tuple[str, str, str]] = set()
         contract = None
         def announce(decision):
             decisions.append(decision)
@@ -187,6 +286,13 @@ class TaskAgent:
         announce({'kind':'scene_observed','explanation':'現在のシーンを観測し、この配置・支持関係・保持状態から新しい作業を計画します。',
             'sim_time':initial.get('sim_time'),'objects':[{k:o.get(k) for k in ('id','position','held_by','touching')} for o in initial['objects']],
             'support_relations':initial.get('support_relations',[])})
+        from backend.app.body import Brain, body_prototype_enabled
+        from backend.app.planning.language_fallback import arm_mentions
+        from backend.app.planning.measurement_flags import enabled as _measured
+
+        body_mode = body_prototype_enabled()
+        body_goals_precompiled = None
+        binding = {'decisions': []}
         try:
             # One grounding pass, recorded. The planner receives the resolved text and its own copy of the
             # decisions, so the same sentence is not rewritten twice with different offsets.
@@ -199,69 +305,65 @@ class TaskAgent:
                           'candidates':decision['candidates'],'alternatives':decision['alternatives']})
             plan = self.plan_call(binding['instruction'], {**initial, 'instruction': instruction}, decisions)
         except SceneReferenceError as error:
-            announce({'kind':'missing_reference','explanation':str(error),'observed':error.diagnosis})
-            return blocked(str(error),'REFERENCE_NOT_PRESENT',error.diagnosis)
+            compiled_body = Brain.compile_instruction(instruction, initial) if body_mode else None
+            if compiled_body is None:
+                announce({'kind':'missing_reference','explanation':str(error),'observed':error.diagnosis})
+                return blocked(str(error),'REFERENCE_NOT_PRESENT',error.diagnosis)
+            prog_b, body_goals_precompiled, body_assump = compiled_body
+            plan = Brain.build_agent_plan(instruction, prog_b, initial, body_goals_precompiled, assumptions=body_assump)
         except PlannerProviderError as error:
-            holds = {s:initial.get('robot',{}).get(s+'_arm',{}).get('held_object') for s in ('left','right')}
-            diagnosis = {'category':error.category,'observed_hands':holds,
-                'required':'指示の対象・順序が既存の操作で表現でき、対象が観測され、必要な手が空いていること。',
-                'capabilities':initial.get('capabilities',{})}
-            announce({'kind':'planning_blocked','explanation':str(error),'observed':diagnosis})
-            return blocked(f'{error.category}: {error}',error.category,diagnosis)
+            compiled_body = Brain.compile_instruction(instruction, initial) if body_mode else None
+            if compiled_body is None:
+                holds = {s:initial.get('robot',{}).get(s+'_arm',{}).get('held_object') for s in ('left','right')}
+                diagnosis = {'category':error.category,'observed_hands':holds,
+                    'required':'指示の対象・順序が既存の操作で表現でき、対象が観測され、必要な手が空いていること。',
+                    'capabilities':initial.get('capabilities',{})}
+                announce({'kind':'planning_blocked','explanation':str(error),'observed':diagnosis})
+                return blocked(f'{error.category}: {error}',error.category,diagnosis)
+            prog_b, body_goals_precompiled, body_assump = compiled_body
+            plan = Brain.build_agent_plan(instruction, prog_b, initial, body_goals_precompiled, assumptions=body_assump)
         original = plan.model_copy(deep=True)
         plan.planning_evidence={**(plan.planning_evidence or {}),'task_start_observation':{
             'sim_time':initial.get('sim_time'),'objects':deepcopy(initial['objects']),
             'support_relations':deepcopy(initial.get('support_relations',[]))}}
         for item in (plan.planning_evidence or {}).get('preparations',[]):
             announce({'kind':'prepare_precondition',**item})
-        # Cheap geometrical questions about the plan, answered before anything moves. Stored with the plan
-        # so a later predictor has contact/path information that does not depend on the outcome.
-        preflight = None
-        try:
-            from backend.app.planning.preflight import run_preflight
-            preflight = run_preflight(getattr(self.executor, 'env', None),
-                                      getattr(self.executor, 'controller', None), plan.program)
-            plan.planning_evidence = {**(plan.planning_evidence or {}), 'preflight': preflight}
-        except Exception as error:
-            preflight = {'available': False, 'reason': f'{type(error).__name__}: {error}'}
-            plan.planning_evidence = {**(plan.planning_evidence or {}), 'preflight': preflight}
-        # An arm that cannot reach the object is measured before any motion. Measured 2026-11-09: a right-hand
-        # instruction for a cube at y=+0.264 failed twelve attempts in the approach search; both arms answer
-        # this question in milliseconds.
-        #
-        # What happens next depends on who chose the hand. If the *instruction* named it, the request cannot be
-        # met and the task stops with the alternative named. If the hand was only inferred, refusing would be
-        # wrong - measured 2026-11-09: "青いキューブを赤いキューブの上に置いて" was refused for the inferred
-        # left hand while the right hand could reach it, so the inferred choice is changed and recorded.
-        from backend.app.planning.language_fallback import arm_mentions
-        from backend.app.planning.measurement_flags import enabled as _measured
-        # The *destination* decides the hand when the instruction does not name one. Measured 2026-11-09: each
-        # zone in these layouts is reachable by exactly one arm (blue by the left, green by the right), so an
-        # inferred hand that cannot reach the target makes the task impossible for a reason that is known
-        # before any motion - and already measured in preflight['zones'].
         explicit_arms = set(arm_mentions(instruction))
-        zone_switch = []
-        for step in (getattr(plan, 'steps', None) or []):
-            target, arm = getattr(step, 'target', None), getattr(step, 'arm', None)
-            zones = (preflight or {}).get('zones') or {}
-            if not target or arm not in ('left', 'right') or arm in explicit_arms:
-                continue
-            if not isinstance(zones.get(target), dict):
-                continue
-            if (zones[target].get(arm) or {}).get('reachable') is False:
-                alternatives = [name for name in ('left', 'right') if name != arm
-                                and (zones[target].get(name) or {}).get('reachable') is True]
-                if not alternatives:
-                    continue
-                for other_step in (getattr(plan, 'steps', None) or []):
-                    if getattr(other_step, 'arm', None) == arm:
-                        other_step.arm = alternatives[0]
-                for action in (getattr(getattr(plan, 'program', None), 'actions', None) or []):
-                    if getattr(action, 'arm', None) == arm:
-                        action.arm = alternatives[0]
-                zone_switch.append({'target': target, 'from': arm, 'to': alternatives[0],
-                                    'basis': 'the other arm is the one that can reach that destination',
-                                    'residual_m': (zones[target].get(alternatives[0]) or {}).get('best_residual_m')})
+        source = requested_program(original)
+        if body_mode and Brain.supports_program(source) and not (plan.goal or {}).get('already_satisfied'):
+            if body_goals_precompiled is None:
+                body_goals_precompiled = Brain.goals_from_program(
+                    source, initial, instruction=instruction, explicit_arms=explicit_arms
+                )
+            plan = Brain.build_agent_plan(instruction, source, initial, body_goals_precompiled, base_plan=plan)
+            preflight = {'available': False, 'skipped_because': 'body_prototype_enabled'}
+            unreachable = []
+        else:
+            # Cheap geometrical questions about the plan, answered before anything moves. Stored with the plan
+            # so a later predictor has contact/path information that does not depend on the outcome.
+            preflight = _run_preflight_safe(self.executor, plan)
+            plan.planning_evidence = {**(plan.planning_evidence or {}), 'preflight': preflight}
+            rows = list((preflight or {}).get('arms', []))
+            unreachable = ([row for row in rows if row.get('verdict') == 'REQUESTED_ARM_UNREACHABLE']
+                           if _measured('arm_preflight') else [])
+            if not (plan.goal or {}).get('already_satisfied') and not plan.goal_program:
+                plan, arm_choices, preflight = _resolve_and_compile(
+                    self.executor, source, initial, instruction,
+                    explicit_arms=explicit_arms, preflight=preflight, base_plan=plan,
+                )
+                if arm_choices:
+                    explanation = (
+                        '指示に手の指定が無いため、物体に届く手と配置先に届く手の間で受け渡しする計画にしました。'
+                        if any(c.get('handover') for c in arm_choices)
+                        else '指示に手の指定が無いため、到達できる手を選びました。'
+                    )
+                    announce({'kind': 'arm_choice', 'explanation': explanation, 'arm_choice': arm_choices})
+                    # Re-derive with the same gate: recomputing unconditionally is how a refusal crept back in while the
+                    # flag that governs it was off (measured 2026-11-10: an ARM_CANNOT_REACH with OPENARM_MEASURE_ARM_PREFLIGHT
+                    # unset, i.e. default off).
+                    unreachable = ([row for row in (preflight or {}).get('arms', [])
+                                    if row.get('verdict') == 'REQUESTED_ARM_UNREACHABLE']
+                                   if _measured('arm_preflight') else [])
         # A hand the instruction names, aimed at a destination that hand cannot reach, is impossible as stated.
         # This is a *layout* fact (asked from the fixed posture set), so saying it is not the momentary judgement
         # that measurably refused work the robot could do - it is the same answer every time, for every stance.
@@ -284,50 +386,11 @@ class TaskAgent:
                 raise GroundingError(
                     f"ARM_CANNOT_REACH: the {first['arm']} hand cannot reach {first['target']} in this layout "
                     f"(reachable: {', '.join(first['reachable_arms']) or 'neither hand'})")
-        if zone_switch:
-            plan.planning_evidence = {**(plan.planning_evidence or {}),
-                                      'arm_choice': (plan.planning_evidence or {}).get('arm_choice', []) + zone_switch}
-            announce({'kind': 'arm_choice',
-                      'explanation': '指示に手の指定が無いため、目的地に届く手を選びました。',
-                      'arm_choice': zone_switch})
-        # Two decisions live here and only one was measured as harmful. *Refusing* because the requested hand
-        # cannot reach (a momentary answer) threw away work the robot could do, so it stays off by default.
-        # *Switching* a hand the instruction never named costs nothing, so it always runs.
-        rows = list((preflight or {}).get('arms', []))
-        unreachable = ([row for row in rows if row.get('verdict') == 'REQUESTED_ARM_UNREACHABLE']
-                       if _measured('arm_preflight') else [])
-        from backend.app.planning.language_fallback import arm_mentions
-        explicit = set(arm_mentions(instruction))
-        switchable = [row for row in rows
-                      if row.get('verdict') == 'REQUESTED_ARM_UNREACHABLE'
-                      and row['arm'] not in explicit and row.get('reachable_arms')]
-        if switchable:
-            changes = []
-            for row in switchable:
-                alternative = row['reachable_arms'][0]
-                _switch_plan_arm(plan, row['arm'], alternative)
-                changes.append({'object': row['object'], 'from': row['arm'], 'to': alternative,
-                                'basis': 'the hand was not requested; the other one has a screened approach',
-                                'screen': (row.get('screen') or {}).get(alternative)})
-            plan.planning_evidence = {**(plan.planning_evidence or {}),
-                                      'arm_choice': changes}
-            announce({'kind': 'arm_choice', 'explanation':
-                      '指示に手の指定が無いため、接近経路が確認できた手を選びました。',
-                      'arm_choice': changes})
-            preflight = run_preflight(getattr(self.executor, 'env', None),
-                                      getattr(self.executor, 'controller', None), plan.program)
-            plan.planning_evidence = {**(plan.planning_evidence or {}), 'preflight': preflight}
-            # Re-derive with the same gate: recomputing unconditionally is how a refusal crept back in while the
-            # flag that governs it was off (measured 2026-11-10: an ARM_CANNOT_REACH with OPENARM_MEASURE_ARM_PREFLIGHT
-            # unset, i.e. default off).
-            unreachable = ([row for row in (preflight or {}).get('arms', [])
-                            if row.get('verdict') == 'REQUESTED_ARM_UNREACHABLE']
-                           if _measured('arm_preflight') else [])
         if _measured('requested_hand_preflight'):
             # Experimental only: failure of this bounded pose search does not prove impossibility.
             measured_hand = _reachability_report(self.executor, plan)
             if (measured_hand.get('verdict') == 'REQUESTED_HAND_UNREACHABLE'
-                    and measured_hand.get('requested_arm') in explicit):
+                    and measured_hand.get('requested_arm') in explicit_arms):
                 plan.planning_evidence = {**(plan.planning_evidence or {}),
                                           'requested_hand_refusal': measured_hand}
                 raise GroundingError("ARM_CANNOT_REACH" + _reachability_sentence(measured_hand))
@@ -350,8 +413,7 @@ class TaskAgent:
                 plan.assumptions.append(decision['explanation'])
         # Replay is restricted to idempotent rigid-cube tasks. No automatic
         # double pour, second throw, joint increment or relative arm displacement.
-        source = requested_program(original)
-        contract = TaskContract.freeze(instruction, original, source)
+        contract = TaskContract.freeze(instruction, plan, source)
         receipts = ContractEvidence(contract)
         announce({'kind':'task_contract_bound','explanation':'元の目的・対象・順序を固定し、以後の計画と実行証拠を別に管理します。',
                   'task_contract':contract.describe()})
@@ -448,6 +510,55 @@ class TaskAgent:
                     result['reachability'] = reachability
                     result['detail'] += _reachability_sentence(reachability)
                 return finish(result)
+            before_handover_state = (
+                frozenset(excluded_handover_meetings),
+                handover_grasp_offset_x,
+                frozenset(excluded_arm_pairs),
+            )
+            failed_ev = failed.get('evidence') or {}
+            failed_skill = str(failed.get('skill') or '')
+            if failed_skill == 'handover_object' or str(category).startswith('HANDOVER_'):
+                for item in (failed_ev.get('tried_candidates') or []):
+                    if isinstance(item, dict) and item.get('name'):
+                        excluded_handover_meetings.add(str(item['name']))
+                chosen_name = (
+                    (failed_ev.get('meeting') or {}).get('chosen')
+                    if isinstance(failed_ev.get('meeting'), dict)
+                    else None
+                )
+                if chosen_name:
+                    excluded_handover_meetings.add(str(chosen_name))
+                if category in {'HANDOVER_NO_RECEIVER_PINCH', 'HANDOVER_APPROACH_COLLISION'} and handover_grasp_offset_x != 0.:
+                    handover_grasp_offset_x = 0.
+                for choice in ((plan.planning_evidence or {}).get('arm_choice') or []):
+                    if choice.get('handover') and choice.get('object') and choice.get('pick_arm') and choice.get('place_arm'):
+                        cands = choice.get('candidates') or []
+                        current_pair = (choice['object'], choice['pick_arm'], choice['place_arm'])
+                        if any((c.get('pick_arm'), c.get('place_arm')) != (choice['pick_arm'], choice['place_arm'])
+                               and not c.get('excluded') for c in cands):
+                            excluded_arm_pairs.add(current_pair)
+            elif failed_skill == 'approach_object' and category in {'APPROACH_COLLISION', 'IK_FAILURE', 'MOTION_BLOCKED'}:
+                step_idx = failed.get('step_index')
+                failed_step = (
+                    plan.steps[step_idx]
+                    if isinstance(step_idx, int) and 0 <= step_idx < len(plan.steps)
+                    else None
+                )
+                if failed_step is not None and getattr(failed_step, 'grasp_offset_x', 0.) != 0. and handover_grasp_offset_x != 0.:
+                    handover_grasp_offset_x = 0.
+            handover_adapted = (
+                frozenset(excluded_handover_meetings),
+                handover_grasp_offset_x,
+                frozenset(excluded_arm_pairs),
+            ) != before_handover_state
+            if handover_adapted:
+                announce({
+                    'kind': 'handover_adaptation',
+                    'explanation': '受け渡し・接近で失敗した候補条件を更新し、別の受け渡し条件で再構成します。',
+                    'excluded_meetings': sorted(excluded_handover_meetings),
+                    'handover_grasp_offset_x': handover_grasp_offset_x,
+                    'excluded_arm_pairs': [list(p) for p in sorted(excluded_arm_pairs)],
+                })
             legal, continuation, alternate = [], None, None
             prefix = 0 if plan.goal_program else completed_prefix(plan,result)
             if plan.goal_program:
@@ -457,7 +568,13 @@ class TaskAgent:
             elif prefix<len(plan.program['actions']):
                 try:
                     remaining = TaskProgram(actions=source.actions[receipts.completed:])
-                    continuation = compile_prepared_program(remaining,observed)
+                    continuation, _, _ = _resolve_and_compile(
+                        self.executor, remaining, observed, instruction,
+                        explicit_arms=explicit_arms, compile_unconditionally=True,
+                        handover_grasp_offset_x=handover_grasp_offset_x,
+                        exclude_meetings=sorted(excluded_handover_meetings),
+                        excluded_pairs=excluded_arm_pairs,
+                    )
                     # Retain every original final predicate, including objects
                     # placed before this suffix. The scene has not been reset.
                     continuation.goal = contract.verification_plan(continuation).goal
@@ -468,7 +585,7 @@ class TaskAgent:
                     # measured 2026-10-27, the resumed approach found the cube in the air at z=0.93 and reported a
                     # collision, and on another run approached where the cube no longer was.
                     object_left_the_hand = str(failed.get('skill') or '') in {'throw_object', 'release_object'}
-                    repeats_the_same_contact = _repeats_measured_contact(mechanism, failure_receipt)
+                    repeats_the_same_contact = _repeats_measured_contact(mechanism, failure_receipt) and not handover_adapted
                     if (prefix > 0 and not object_left_the_hand and not repeats_the_same_contact
                             and not any(r.get('decision') == 'resume' for r in recoveries)):
                         legal.append('resume')
@@ -590,7 +707,13 @@ class TaskAgent:
                     return finish(result)
                 try:
                     observed=self.executor.world_state()
-                    if source.goals:
+                    if body_mode and Brain.supports_program(source):
+                        rem_prog = source if source.goals else TaskProgram(actions=source.actions[receipts.completed:] or source.actions)
+                        b_goals = Brain.goals_from_program(rem_prog, observed, instruction=instruction, explicit_arms=explicit_arms)
+                        plan = Brain.build_agent_plan(instruction, rem_prog, observed, b_goals, base_plan=original)
+                        if not source.goals:
+                            plan.goal = contract.verification_plan(plan).goal
+                    elif source.goals:
                         # The inner goal executor already tracks failed effects;
                         # repositioning the arms is a real change before retrying.
                         plan=compile_prepared_program(source,observed)
@@ -602,7 +725,13 @@ class TaskAgent:
                         if not remaining_actions:
                             remaining_actions = source.actions
                         remaining=TaskProgram(actions=remaining_actions)
-                        plan=compile_prepared_program(remaining,observed)
+                        plan, _, _ = _resolve_and_compile(
+                            self.executor, remaining, observed, instruction,
+                            explicit_arms=explicit_arms, compile_unconditionally=True,
+                            handover_grasp_offset_x=handover_grasp_offset_x,
+                            exclude_meetings=sorted(excluded_handover_meetings),
+                            excluded_pairs=excluded_arm_pairs,
+                        )
                         plan.goal=contract.verification_plan(plan).goal
                 except GroundingError as error:
                     result['detail']='現状を維持した復旧後も計画できませんでした: '+str(error)
@@ -617,9 +746,21 @@ class TaskAgent:
                 receipts.reset_epoch()
                 epoch_initial = self.executor.world_state()
                 try:
-                    plan = compile_prepared_program(source,epoch_initial)
+                    if body_mode and Brain.supports_program(source):
+                        b_goals = Brain.goals_from_program(source, epoch_initial, instruction=instruction, explicit_arms=explicit_arms)
+                        plan = Brain.build_agent_plan(instruction, source, epoch_initial, b_goals, base_plan=original)
+                    else:
+                        plan, _, _ = _resolve_and_compile(
+                            self.executor, source, epoch_initial, instruction,
+                            explicit_arms=explicit_arms, compile_unconditionally=True,
+                            handover_grasp_offset_x=handover_grasp_offset_x,
+                            exclude_meetings=sorted(excluded_handover_meetings),
+                            excluded_pairs=excluded_arm_pairs,
+                        )
                 except GroundingError as error:
                     return blocked(str(error),'RECOVERY_PRECONDITION_FAILED')
-            for field in ('provider','model','provider_error'):
-                setattr(plan,field,getattr(original,field))
+            from backend.app.planning.agent_planner import PROVENANCE_FIELDS
+            for field in PROVENANCE_FIELDS:
+                if hasattr(original, field):
+                    setattr(plan, field, deepcopy(getattr(original, field)))
         return blocked('AGENT_ATTEMPT_BUDGET','AGENT_ATTEMPT_BUDGET')

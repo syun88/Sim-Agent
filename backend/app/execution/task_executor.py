@@ -115,6 +115,17 @@ class TaskExecutor:
                 continue
             if emit:
                 emit('task_homing',status='HOMING',detail=f'{arm}: 物体の配置を維持してホームへ戻します。')
+            if not clear_contacts:
+                from backend.app.body import BodyExecutor, body_prototype_enabled
+
+                if body_prototype_enabled():
+                    body_res = BodyExecutor(self.env, self.controller).safe_retreat_empty_arms(
+                        min_clearance_m=0.040,
+                        target_clearance_m=0.015,
+                        prefer_home=True,
+                    )
+                    results = list(body_res.get("arms") or [])
+                    break
             result=self.skills.park_empty_arm(arm)
             results.append({'arm':arm,**result})
             if not result['success']:
@@ -130,7 +141,85 @@ class TaskExecutor:
                 'stationary_object_displacements_m':displacement,
                 'failure_category':None if preserved else 'HOMING_DISTURBED_SCENE'}
 
+    def _run_body_goals(self, plan, *, emit=None, should_stop=None) -> dict:
+        from backend.app.body import BodyExecutor, Brain
+        from backend.app.skills.robot_skills import SkillError
+
+        started = time.perf_counter()
+        self.controller.cancelled = False
+        self.controller.should_stop = should_stop
+        initial = self.world_state()
+        specs = (plan.planning_evidence or {}).get("body_goal_specs") or []
+        goals = Brain.deserialize_goals(specs)
+        body = BodyExecutor(self.env, self.controller)
+        results = []
+        for index, goal in enumerate(goals):
+            if self.controller.stop_requested():
+                break
+            step_meta = plan.steps[index].model_dump() if index < len(plan.steps) else {
+                "skill": "move_to_target", "arm": goal.arm or "left", "object": goal.obj, "target": goal.target
+            }
+            if emit:
+                emit("skill_started", step_index=index, step=step_meta, world_state=build_world_state(self.env))
+            step_started = time.perf_counter()
+            try:
+                rec = body.run_goals([goal], emit=emit, should_stop=should_stop)[0]
+                if rec.get("arm") in {"left", "right"}:
+                    if index < len(plan.steps):
+                        plan.steps[index].arm = rec["arm"]
+                    if index == 0:
+                        plan.arm = rec["arm"]
+                    for chk in ((plan.goal or {}).get("checks") or []):
+                        if isinstance(chk, dict) and "arm" in chk:
+                            if goal.obj is None or chk.get("object") in {None, goal.obj}:
+                                chk["arm"] = rec["arm"]
+                rec["step_index"] = index
+                rec["world_state"] = build_world_state(self.env)
+            except SkillError as exc:
+                rec = {
+                    "skill": step_meta.get("skill", "move_to_target"),
+                    "goal_kind": goal.kind,
+                    "arm": step_meta.get("arm", "left"),
+                    "object": goal.obj,
+                    "target": goal.target,
+                    "action_index": goal.action_index if goal.action_index is not None else index,
+                    "step_index": index,
+                    "success": False,
+                    "error": exc.category,
+                    "detail": str(exc),
+                    "evidence": getattr(exc, "evidence", {}) or {},
+                    "duration": time.perf_counter() - step_started,
+                    "world_state": build_world_state(self.env),
+                    "contacts_after_failure": self.env.contact_names(),
+                }
+            results.append(rec)
+            if emit:
+                emit("skill_finished", step_index=index, result=rec)
+            if not rec.get("success"):
+                break
+        stopped = self.controller.stop_requested()
+        if emit:
+            emit("verifying")
+        verification = verify_task_goal(self.env, plan, results, initial_state=initial)
+        stopped = self.controller.stop_requested() or stopped
+        success = verification["success"] and not stopped
+        return {
+            "success": bool(success),
+            "status": "STOPPED" if stopped else "SUCCEEDED" if success else "FAILED",
+            "plan": plan.model_dump(),
+            "skills": results,
+            "verification": verification,
+            "initial_world_state": initial,
+            "final_world_state": build_world_state(self.env),
+            "retry_count": 0,
+            "total_duration": time.perf_counter() - started,
+        }
+
     def run(self, plan, *, emit=None, should_stop=None, force_failure=False) -> dict:
+        from backend.app.body import body_prototype_enabled
+
+        if body_prototype_enabled() and (plan.planning_evidence or {}).get("body_goal_specs") and not force_failure:
+            return self._run_body_goals(plan, emit=emit, should_stop=should_stop)
         if plan.goal_program:
             from backend.app.execution.goal_executor import run_goal_program
             return run_goal_program(self, plan, emit=emit, should_stop=should_stop, force_failure=force_failure)
