@@ -148,3 +148,21 @@ def test_an_inside_footprint_still_requires_release_and_stability():
     env.object_contacts = lambda *a: []
     env.object_linear_speed = lambda name: .03
     assert verify_place_goal(env, 'red_cube', 'blue_zone')['success'] is False
+
+
+def test_zone_site_spec_drives_both_radius_and_visual_markers(genesis_env):
+    from backend.app.simulation.openarm_v2.definition import ZONES
+    from backend.app.simulation.openarm_v2.scene import zone_site_radius, zone_site_spec
+
+    for name in ZONES:
+        spec = zone_site_spec(name)
+        assert spec is not None
+        assert spec["radius"] == pytest.approx(zone_site_radius(name))
+        assert len(spec["pos"]) == 3 and len(spec["rgba"]) == 4
+        assert name in genesis_env._zone_visuals
+        marker, default_pos = genesis_env._zone_visuals[name]
+        assert len(marker.geoms) == 0  # visual-only, zero collision geometry
+        assert len(marker.vgeoms) == 1
+        np.testing.assert_allclose(marker.get_pos().cpu().numpy(), genesis_env.zone_position(name), atol=1e-4)
+        np.testing.assert_allclose(default_pos, genesis_env.zone_position(name), atol=1e-4)
+

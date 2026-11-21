@@ -382,6 +382,28 @@ class GenesisOpenArmV2Environment(SimulationBackend):
         )
         material = self._gs.materials.Rigid(needs_coup=False) if build_wine else None
         self._entity = self._scene.add_entity(self._gs.morphs.MJCF(file=self._scene_xml), material=material)
+        self._zone_visuals: dict[str, tuple[object, tuple[float, float, float]]] = {}
+        if build_cubes:
+            from backend.app.simulation.openarm_v2.scene import zone_site_spec
+            # Genesis ignores MJCF <site> elements, so mirror each circular zone site as a visual-only,
+            # non-colliding disc driven from the same XML coordinates/radius/RGBA.
+            for zone_name in ZONES:
+                spec = zone_site_spec(zone_name)
+                if spec is None:
+                    continue
+                marker = self._scene.add_entity(
+                    self._gs.morphs.Cylinder(
+                        pos=spec["pos"],
+                        radius=spec["radius"],
+                        height=spec["height"],
+                        fixed=True,
+                        collision=False,
+                        visualization=True,
+                    ),
+                    surface=self._gs.surfaces.Default(color=spec["rgba"], roughness=0.8),
+                    material=material,
+                )
+                self._zone_visuals[zone_name] = (marker, spec["pos"])
         if build_wine:
             from backend.app.simulation.genesis_backend.wine import WineWorld
             # Same tabletop height, also a collision boundary for spilled particles.
@@ -667,6 +689,9 @@ class GenesisOpenArmV2Environment(SimulationBackend):
             for idx, name in enumerate(self._cube_names):
                 parked = np.array([0.30 + idx * 0.12, 3.0, -0.975, 1.0, 0.0, 0.0, 0.0], dtype=np.float32)
                 entity.set_qpos(parked, self._object_qs[name] + np.arange(7), zero_velocity=True)
+        for idx, (zone_name, (marker, default_pos)) in enumerate(getattr(self, "_zone_visuals", {}).items()):
+            target_pos = default_pos if self._active_cubes else (0.30 + idx * 0.15, 3.0, -1.0)
+            marker.set_pos(np.asarray(target_pos, dtype=np.float32))
         if self._wine:
             if self._active_wine:
                 self._scene.sim._rigid_only = False
