@@ -1,0 +1,1543 @@
+"""The 4 universal contact-mode primitives of the Body/Cerebellum layer.
+
+Every manipulation task executes through:
+1. transit               (empty-limb collision-clear minimum-effort motion)
+2. engage_contact        (freedom-aware pinch + integrated verification lift)
+3. transport_constrained (PlaceConstraint / TransferConstraint / PourConstraint)
+4. release_contact       (physical unpinch + minimal clear retreat)
+"""
+from __future__ import annotations
+
+import logging
+import time
+from typing import Callable, Sequence
+
+import numpy as np
+from scipy.spatial.transform import Rotation
+
+from backend.app.body.contracts import (
+    BodyGoal,
+    PlaceConstraint,
+    PoseFreedom,
+    PourConstraint,
+    SafetyConstraints,
+    TransferConstraint,
+)
+from backend.app.body.solver import (
+    _pose_of,
+    effort_weights,
+    path_is_clear_generic,
+    plan_minimal_handover,
+    plan_minimal_safe_retreat,
+    plan_minimal_transit,
+    solve_minimal_ik,
+    weighted_l1,
+)
+from backend.app.control.motion import joint_spline
+from backend.app.simulation.openarm_v2.definition import FINGERTIP_MIDPOINT, RELEASE_HEIGHT
+
+logger = logging.getLogger(__name__)
+
+
+def _route_duration(route: list[np.ndarray], *, speed_rad_s: float = 1.35, min_duration: float = 0.25) -> float:
+    if len(route) < 2:
+        return min_duration
+    total_max = sum(float(np.max(np.abs(b - a))) for a, b in zip(route, route[1:]))
+    return max(min_duration, total_max / speed_rad_s)
+
+
+def _end_pose_for_route(env, arm: str, q_end: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    try:
+        kin = env.arm_kinematics(arm)
+        pos, rot = _pose_of(kin, q_end)
+        return np.asarray(pos, float), np.asarray(rot, float)
+    except Exception:
+        return env.ee_pose(arm)
+
+
+def _grasp_rotation_for_yaw(yaw_deg: float, tilt_deg: float = 10.0) -> np.ndarray:
+    base = np.array([[0.0, 0.0, -1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]], dtype=float)
+    tilt = np.deg2rad(tilt_deg)
+    rot_tilt = np.array(
+        [[np.cos(tilt), 0.0, np.sin(tilt)], [0.0, 1.0, 0.0], [-np.sin(tilt), 0.0, np.cos(tilt)]],
+        dtype=float,
+    )
+    return Rotation.from_euler("z", yaw_deg, degrees=True).as_matrix() @ (base @ rot_tilt)
+
+
+class BodyExecutor:
+    """Executes Brain goals through the 4 universal Body primitives."""
+
+    def __init__(self, env, controller):
+        self.env = env
+        self.controller = controller
+
+    def _require_hold(self, arm: str, obj: str) -> None:
+        from backend.app.skills.robot_skills import SkillError
+
+        if not self.env.pinch_established(obj, arm):
+            raise SkillError("GRASP_LOST", f"{arm} no longer holds {obj}")
+
+    def _object_names(self) -> tuple[str, ...]:
+        names = getattr(self.env, "object_names", None)
+        return tuple(names) if names is not None else tuple(self.env.frame().objects)
+
+    def held_object(self, arm: str) -> str | None:
+        return next((obj for obj in self._object_names() if self.env.pinch_established(obj, arm)), None)
+
+    def _move_joint_route(
+        self,
+        arm: str,
+        route: list[np.ndarray],
+        *,
+        duration: float | None = None,
+        trajectory_speed: float = 1.0,
+        phase: str = "body_motion",
+        on_sample: Callable[[], None] | None = None,
+    ):
+        from backend.app.skills.robot_skills import SkillError
+
+        if len(route) < 2 or np.max(np.abs(route[-1] - route[0])) < 1e-4:
+            return None
+        pos_end, rot_end = _end_pose_for_route(self.env, arm, route[-1])
+        dur = _route_duration(route) if duration is None else duration
+        res = self.controller.move_to_site(
+            arm,
+            pos_end,
+            rot_end,
+            planned_joints=route,
+            duration=dur,
+            scale_speed=True,
+            trajectory_speed=trajectory_speed,
+            phase=phase,
+            on_sample=on_sample,
+        )
+        if not res.success:
+            err = SkillError(res.error or "MOTION_BLOCKED", f"Motion blocked in {phase}")
+            err.evidence = {
+                "phase": phase,
+                "position_error": res.position_error,
+                "rotation_error": res.rotation_error,
+            }
+            raise err
+        return res
+
+    # -- Primitive 1: transit -------------------------------------------------
+
+    def transit(
+        self,
+        arm: str,
+        q_goal: np.ndarray,
+        *,
+        allowed_objects: set[str] | None = None,
+        safety: SafetyConstraints | None = None,
+        phase: str = "transit",
+        on_sample: Callable[[], None] | None = None,
+    ) -> dict:
+        from backend.app.skills.robot_skills import SkillError
+
+        safety = safety or SafetyConstraints()
+        route, gap = plan_minimal_transit(
+            self.env,
+            self.controller,
+            arm,
+            q_goal,
+            allowed_objects=allowed_objects,
+            min_clearance_m=safety.min_obstacle_clearance_m,
+            target_clearance_m=safety.target_body_clearance_m,
+        )
+        if route is None:
+            raise SkillError("COLLISION_PATH", f"No clear transit route for {arm}")
+        self._move_joint_route(arm, route, phase=phase, on_sample=on_sample)
+        return {"arm": arm, "waypoints": len(route), "clearance_m": gap}
+
+    # -- Primitive 2: engage_contact ------------------------------------------
+
+    def engage_contact(
+        self,
+        arm: str,
+        obj: str,
+        freedom: PoseFreedom | None = None,
+        safety: SafetyConstraints | None = None,
+    ) -> dict:
+        from backend.app.skills.robot_skills import SkillError
+
+        freedom = freedom or PoseFreedom()
+        safety = safety or SafetyConstraints()
+        if self.held_object(arm):
+            raise SkillError("HAND_OCCUPIED", f"{arm} is already holding an object")
+
+        self.controller.wait_gripper(arm, False, 0.35)
+        obj_pos, obj_rot = self.env.object_pose(obj)
+        q_now = np.asarray(self.env.arm_qpos(arm), float)
+        w = effort_weights(len(q_now))
+
+        # Generate geometrically natural approach yaws anchored to object orientation & arm side
+        if obj.endswith("_cube") or freedom.symmetric_faces == 4:
+            obj_yaw = float(np.rad2deg(np.arctan2(obj_rot[1, 0], obj_rot[0, 0])))
+            primary_yaws = [
+                (obj_yaw + d, 10.0)
+                for d in (0.0, 90.0, -90.0, 180.0, 15.0, -15.0, 30.0, -30.0, 45.0, -45.0, 60.0, -60.0)
+            ]
+            steep_tiers = [
+                [(obj_yaw + d, tilt) for d in (0.0, 90.0, -90.0, 180.0, 45.0, -45.0)]
+                for tilt in (35.0, 55.0, 75.0)
+            ]
+            candidate_tiers = [primary_yaws, *steep_tiers]
+        else:
+            # Cylindrical / unknown object: prefer approaching from arm's side without colliding with tall features
+            side_bias = 0.0
+            candidate_tiers = [
+                [(side_bias + d, t) for t in (10.0, 0.0, 20.0) for d in (0.0, 15.0, -15.0, 30.0, -30.0, 45.0, -45.0, 90.0, -90.0)]
+            ]
+
+        objects_now = {name: self.env.object_pose(name) for name in self._object_names()}
+        stationary = {name: pos.copy() for name, (pos, _) in objects_now.items()}
+
+        def guard_approach():
+            for name, ref_pos in stationary.items():
+                disp = float(np.linalg.norm(self.env.object_pose(name)[0] - ref_pos))
+                if disp > safety.max_disturbance_m:
+                    err = SkillError("APPROACH_COLLISION", f"Approach disturbed {name} by {disp*1000:.1f} mm")
+                    err.evidence = {"object": name, "displacement_m": disp, "phase": "engage_contact"}
+                    raise err
+
+        best_plan = None
+        standoffs = (0.055, 0.040) if obj.endswith("_cube") else (0.075, 0.060, 0.090)
+        for yaws in candidate_tiers:
+            for yaw_deg, tilt_deg in yaws:
+                rot = _grasp_rotation_for_yaw(yaw_deg, tilt_deg=tilt_deg)
+                finger_dir = rot @ np.array([0.0, 0.0, -1.0])
+                pinch_pos = obj_pos - rot @ FINGERTIP_MIDPOINT[arm]
+
+                sol_pinch = solve_minimal_ik(
+                    self.env, self.controller, arm, pinch_pos, rot, q_now=q_now, free_z_rot=False,
+                    limit_margin=safety.joint_limit_margin_rad
+                )
+                if sol_pinch is None:
+                    continue
+
+                for standoff_m in standoffs:
+                    standoff_pos = pinch_pos - standoff_m * finger_dir
+                    sol_standoff = solve_minimal_ik(
+                        self.env, self.controller, arm, standoff_pos, rot, q_now=q_now, free_z_rot=False,
+                        limit_margin=safety.joint_limit_margin_rad
+                    )
+                    if sol_standoff is None:
+                        continue
+
+                    # Re-solve pinch from standoff so final slide is minimal
+                    sol_pinch_near = solve_minimal_ik(
+                        self.env, self.controller, arm, pinch_pos, rot, q_now=sol_standoff.q, free_z_rot=False,
+                        limit_margin=safety.joint_limit_margin_rad
+                    )
+                    if sol_pinch_near is None:
+                        continue
+
+                    # 1) Standoff transit must clear ALL objects (including target)
+                    transit_route, gap = plan_minimal_transit(
+                        self.env,
+                        self.controller,
+                        arm,
+                        sol_standoff.q,
+                        q_start=q_now,
+                        allowed_objects=set(),
+                        min_clearance_m=safety.min_obstacle_clearance_m,
+                    )
+                    if transit_route is None:
+                        continue
+
+                    # 2) Final slide-in must clear non-target objects
+                    slide_clear, _ = path_is_clear_generic(
+                        self.env,
+                        arm,
+                        [sol_standoff.q, sol_pinch_near.q],
+                        objects=objects_now,
+                        allowed_objects={obj},
+                        min_clearance_m=safety.min_obstacle_clearance_m,
+                        target_clearance_m=safety.target_body_clearance_m,
+                    )
+                    if not slide_clear:
+                        continue
+
+                    total_effort = (
+                        sum(weighted_l1(b, a, w) for a, b in zip(transit_route, transit_route[1:]))
+                        + weighted_l1(sol_pinch_near.q, sol_standoff.q, w)
+                    )
+                    if best_plan is None or total_effort < best_plan[0]:
+                        best_plan = (total_effort, transit_route, sol_standoff.q, sol_pinch_near.q, rot, yaw_deg, tilt_deg)
+                    break
+                if best_plan is not None and (best_plan[0] < 2.2 or (not obj.endswith("_cube") and best_plan[0] < 6.0)):
+                    break
+            if best_plan is not None:
+                break
+
+        if best_plan is None:
+            raise SkillError("APPROACH_PATH_UNAVAILABLE", f"No collision-clear pinch route found for {arm} -> {obj}")
+
+        _, transit_route, q_standoff, q_pinch, grasp_rot, yaw_deg, tilt_deg = best_plan
+
+        # Step 1: transit to standoff
+        self._move_joint_route(arm, transit_route, phase="approach", on_sample=guard_approach)
+        guard_approach()
+
+        # Step 2: gentle slide to pinch (re-aim slightly if object shifted <= 4mm)
+        q_cur = np.asarray(self.env.arm_qpos(arm), float)
+        obs_pos, _ = self.env.object_pose(obj)
+        if np.linalg.norm(obs_pos - obj_pos) > 0.0005:
+            pinch_now = obs_pos - grasp_rot @ FINGERTIP_MIDPOINT[arm]
+            sol_reaim = solve_minimal_ik(self.env, self.controller, arm, pinch_now, grasp_rot, q_now=q_cur)
+            if sol_reaim is not None:
+                q_pinch = sol_reaim.q
+        self._move_joint_route(
+            arm,
+            [q_cur, q_pinch],
+            duration=max(0.30, _route_duration([q_cur, q_pinch], speed_rad_s=0.75)),
+            trajectory_speed=0.45,
+            phase="approach",
+            on_sample=guard_approach,
+        )
+        guard_approach()
+
+        # Step 3: physical pinch + single integrated verification/clearance lift
+        before_pos = self.env.object_pose(obj)[0].copy()
+        self.controller.wait_gripper(arm, True, 0.55)
+        if not self.env.pinch_established(obj, arm):
+            raise SkillError("GRASP_FAILED", f"No two-finger contact on {obj} by {arm}")
+
+        lift_m = 0.032 if obj == "wine_bottle" else 0.048
+        ee_now, rot_now = self.env.ee_pose(arm)
+        q_hold = np.asarray(self.env.arm_qpos(arm), float)
+        sol_lift = solve_minimal_ik(
+            self.env,
+            self.controller,
+            arm,
+            ee_now + np.array([0.0, 0.0, lift_m]),
+            rot_now,
+            q_now=q_hold,
+            free_z_rot=False,
+        )
+        if sol_lift is not None:
+            self._move_joint_route(
+                arm,
+                [q_hold, sol_lift.q],
+                duration=0.65 if obj == "wine_bottle" else 0.45,
+                phase="grasp_lift",
+                on_sample=lambda: self._require_hold(arm, obj),
+            )
+        else:
+            res = self.controller.move_to_site(
+                arm, ee_now + np.array([0.0, 0.0, lift_m]), rot_now, duration=0.55,
+                on_sample=lambda: self._require_hold(arm, obj),
+            )
+            if not res.success:
+                raise SkillError(res.error or "IK_FAILURE", "Hold verification lift failed")
+
+        after_pos = self.env.object_pose(obj)[0]
+        rose = float(after_pos[2] - before_pos[2])
+        if rose < 0.50 * lift_m or not self.env.pinch_established(obj, arm):
+            raise SkillError("GRASP_LOST", f"{obj} rose only {rose*1000:.1f} mm during verification lift")
+
+        return {
+            "arm": arm,
+            "object": obj,
+            "yaw_deg": yaw_deg,
+            "tilt_deg": tilt_deg,
+            "object_rose_m": rose,
+            "pinch_contacts": sorted(self.env.object_contacts(obj, arm)),
+        }
+
+    # -- Primitive 3: transport_constrained -----------------------------------
+
+    def transport_constrained(
+        self,
+        arm: str,
+        obj: str,
+        constraint: PlaceConstraint | TransferConstraint | PourConstraint,
+        safety: SafetyConstraints | None = None,
+    ) -> dict:
+        safety = safety or SafetyConstraints()
+        if isinstance(constraint, PlaceConstraint):
+            return self._transport_place(arm, obj, constraint, safety)
+        if isinstance(constraint, TransferConstraint):
+            return self._transport_handover(arm, obj, constraint, safety)
+        if isinstance(constraint, PourConstraint):
+            return self._transport_pour(arm, obj, constraint, safety)
+        raise ValueError(f"Unsupported transport constraint: {type(constraint).__name__}")
+
+    def _transport_place(self, arm: str, obj: str, constraint: PlaceConstraint, safety: SafetyConstraints) -> dict:
+        from backend.app.skills.robot_skills import SkillError
+        from backend.app.skills.placement_geometry import measure
+        from backend.app.skills.spatial_placement import relative_destination
+
+        def _upright_ee_rotation(obj_rot: np.ndarray, ee_rot: np.ndarray) -> tuple[np.ndarray, float]:
+            up_ax = int(np.argmax(np.abs(obj_rot[2, :])))
+            obj_up = np.asarray(obj_rot[:, up_ax], float) * (1.0 if obj_rot[2, up_ax] >= 0.0 else -1.0)
+            obj_up = obj_up / max(1e-9, float(np.linalg.norm(obj_up)))
+            world_up = np.array([0.0, 0.0, 1.0], dtype=float)
+            tilt_rad = float(np.arccos(np.clip(float(np.dot(obj_up, world_up)), -1.0, 1.0)))
+            if tilt_rad < 1e-4:
+                return ee_rot.copy(), tilt_rad
+            axis = np.cross(obj_up, world_up)
+            axis_norm = float(np.linalg.norm(axis))
+            if axis_norm < 1e-6:
+                r_align = Rotation.from_euler("x", np.pi).as_matrix()
+            else:
+                r_align = Rotation.from_rotvec((axis / axis_norm) * tilt_rad).as_matrix()
+            return r_align @ ee_rot, tilt_rad
+
+        self._require_hold(arm, obj)
+        target = constraint.target
+        stationary = {
+            name: np.asarray(self.env.object_pose(name)[0], float).copy()
+            for name in self._object_names()
+            if name != obj
+        }
+        carry_objects = {name: self.env.object_pose(name) for name in stationary}
+
+        def guard_carry():
+            self._require_hold(arm, obj)
+            for name, ref_pos in stationary.items():
+                disp = float(np.linalg.norm(self.env.object_pose(name)[0] - ref_pos))
+                if disp > safety.max_disturbance_m:
+                    err = SkillError("CARRY_COLLISION", f"Carrying {obj} disturbed {name} by {disp*1000:.1f} mm")
+                    err.evidence = {"object": name, "carrying": obj, "displacement_m": disp, "phase": "carry"}
+                    raise err
+
+        obj_pos, obj_rot = self.env.object_pose(obj)
+        ee_now, rot_now = self.env.ee_pose(arm)
+        grasp_offset = rot_now.T @ (obj_pos - ee_now)
+        q_now = np.asarray(self.env.arm_qpos(arm), float)
+
+        ee_rot_upright, tilt_rad = _upright_ee_rotation(obj_rot, rot_now)
+        if constraint.freedom.upright_only and tilt_rad > np.deg2rad(4.0):
+            table_h = float(getattr(self.env, "table_height", 1.0))
+            level_pos = np.array([obj_pos[0], obj_pos[1], max(float(obj_pos[2]), table_h + 0.085)], dtype=float)
+            sol_level = solve_minimal_ik(
+                self.env,
+                self.controller,
+                arm,
+                level_pos,
+                ee_rot_upright,
+                q_now=q_now,
+                free_z_rot=constraint.freedom.free_z_rot,
+                pos_offset_in_rot=grasp_offset,
+                obj_center=level_pos,
+                limit_margin=safety.joint_limit_margin_rad,
+            )
+            if sol_level is not None:
+                route_level, _ = plan_minimal_transit(
+                    self.env,
+                    self.controller,
+                    arm,
+                    sol_level.q,
+                    q_start=q_now,
+                    objects=carry_objects,
+                    min_clearance_m=safety.min_obstacle_clearance_m,
+                    allow_clearance_exit=True,
+                )
+                if route_level is not None:
+                    self._move_joint_route(
+                        arm,
+                        route_level,
+                        duration=max(0.35, _route_duration(route_level, speed_rad_s=1.00)),
+                        phase="carry_level",
+                        on_sample=guard_carry,
+                    )
+                    guard_carry()
+                    obj_pos, obj_rot = self.env.object_pose(obj)
+                    ee_now, rot_now = self.env.ee_pose(arm)
+                    grasp_offset = rot_now.T @ (obj_pos - ee_now)
+                    q_now = np.asarray(self.env.arm_qpos(arm), float)
+                    ee_rot_upright, tilt_rad = _upright_ee_rotation(obj_rot, rot_now)
+
+        target_base_rot = ee_rot_upright if constraint.freedom.upright_only else rot_now
+
+        if constraint.relation != "in":
+            requested = np.asarray(
+                relative_destination(self.env, obj, target, constraint.relation, arm, constraint.distance_cm),
+                dtype=float,
+            )
+            if constraint.freedom.upright_only and constraint.relation == "on" and tilt_rad > np.deg2rad(6.0):
+                bounds = np.asarray(self.env.object_bounds(obj), float)
+                support = np.asarray(self.env.object_bounds(target), float)
+                flat_half_z = 0.5 * float(np.min(bounds[1] - bounds[0]))
+                cur_bottom = float(obj_pos[2] - bounds[0, 2])
+                if flat_half_z < cur_bottom:
+                    requested[2] = float(support[1, 2]) + flat_half_z + 0.003
+            candidates = [requested]
+        else:
+            zone = np.asarray(self.env.zone_position(target), float)
+            for other, pos in self.env.frame().objects.items():
+                if other != obj and np.linalg.norm(np.asarray(pos)[:2] - zone[:2]) < 0.075 and abs(pos[2] - zone[2]) < 0.06:
+                    raise SkillError("TARGET_OCCUPIED", f"{other} occupies {target}")
+
+            release_z = RELEASE_HEIGHT if target.endswith("_zone") else float(zone[2] + 0.055)
+            requested = np.array([zone[0], zone[1], release_z], dtype=float)
+
+            # Sample inside target region; NO _align_for_placement wrist flip!
+            candidates = [requested]
+            region = self.env.placement_region(target)
+            radius = float(region.get("radius_m") or 0.04)
+            step = min(0.02, max(0.008, radius * 0.4))
+            for dx, dy in ((step, 0.0), (-step, 0.0), (0.0, step), (0.0, -step)):
+                pt = requested.copy()
+                pt[0] += dx
+                pt[1] += dy
+                geom = measure(self.env, obj, target, point=pt)
+                if geom.get("contained") is True:
+                    candidates.append(pt)
+
+        chosen = None
+        for pt in candidates:
+            sol = solve_minimal_ik(
+                self.env,
+                self.controller,
+                arm,
+                pt,
+                target_base_rot,
+                q_now=q_now,
+                free_z_rot=constraint.freedom.free_z_rot,
+                pos_offset_in_rot=grasp_offset,
+                obj_center=pt,
+                limit_margin=safety.joint_limit_margin_rad,
+            )
+            if sol is not None:
+                chosen = (pt, sol)
+                break
+
+        if chosen is None:
+            raise SkillError("DESTINATION_UNREACHABLE", f"{arm} cannot reach {target} inside pose freedom")
+
+        desired_obj, sol_dest = chosen
+
+        used_vertical_descent = False
+        if constraint.relation == "on":
+            for hover_dz in (0.045, 0.032):
+                hover_pos = desired_obj + np.array([0.0, 0.0, hover_dz])
+                sol_hover = solve_minimal_ik(
+                    self.env,
+                    self.controller,
+                    arm,
+                    hover_pos,
+                    sol_dest.rotation,
+                    q_now=q_now,
+                    free_z_rot=False,
+                    pos_offset_in_rot=grasp_offset,
+                    obj_center=hover_pos,
+                    limit_margin=safety.joint_limit_margin_rad,
+                )
+                if sol_hover is None:
+                    continue
+                hover_route, _ = plan_minimal_transit(
+                    self.env,
+                    self.controller,
+                    arm,
+                    sol_hover.q,
+                    q_start=q_now,
+                    objects=carry_objects,
+                    min_clearance_m=safety.min_obstacle_clearance_m,
+                    allow_clearance_exit=True,
+                )
+                if hover_route is None:
+                    continue
+                self._move_joint_route(
+                    arm,
+                    hover_route,
+                    duration=max(0.45, _route_duration(hover_route, speed_rad_s=1.20)),
+                    phase="carry",
+                    on_sample=guard_carry,
+                )
+                guard_carry()
+
+                q_hover_cur = np.asarray(self.env.arm_qpos(arm), float)
+                sol_descend = solve_minimal_ik(
+                    self.env,
+                    self.controller,
+                    arm,
+                    desired_obj,
+                    sol_dest.rotation,
+                    q_now=q_hover_cur,
+                    free_z_rot=False,
+                    pos_offset_in_rot=grasp_offset,
+                    obj_center=desired_obj,
+                    limit_margin=safety.joint_limit_margin_rad,
+                )
+                q_end = sol_descend.q if sol_descend is not None else sol_dest.q
+                mid_desc_pos = 0.5 * (hover_pos + desired_obj)
+                sol_mid_desc = solve_minimal_ik(
+                    self.env,
+                    self.controller,
+                    arm,
+                    mid_desc_pos,
+                    sol_dest.rotation,
+                    q_now=0.5 * (q_hover_cur + q_end),
+                    free_z_rot=False,
+                    pos_offset_in_rot=grasp_offset,
+                    obj_center=mid_desc_pos,
+                    limit_margin=safety.joint_limit_margin_rad,
+                )
+                descend_route = [q_hover_cur, sol_mid_desc.q, q_end] if sol_mid_desc is not None else [q_hover_cur, q_end]
+                self._move_joint_route(
+                    arm,
+                    descend_route,
+                    duration=max(0.35, _route_duration(descend_route, speed_rad_s=0.65)),
+                    trajectory_speed=0.65,
+                    phase="carry_descend",
+                    on_sample=guard_carry,
+                )
+                guard_carry()
+                used_vertical_descent = True
+                break
+
+        if not used_vertical_descent:
+            # Single continuous curve: add a high mid-point only if direct spline drops close to obstacles
+            route = [q_now, sol_dest.q]
+            clear_direct, _ = path_is_clear_generic(
+                self.env, arm, route, objects=carry_objects, min_clearance_m=safety.min_obstacle_clearance_m,
+                allow_clearance_exit=True
+            )
+            if not clear_direct:
+                mid_pos = 0.5 * (obj_pos + desired_obj)
+                mid_pos[2] = max(obj_pos[2], desired_obj[2]) + 0.055
+                sol_mid = solve_minimal_ik(
+                    self.env, self.controller, arm, mid_pos, target_base_rot, q_now=0.5 * (q_now + sol_dest.q),
+                    free_z_rot=constraint.freedom.free_z_rot, pos_offset_in_rot=grasp_offset, obj_center=mid_pos
+                )
+                if sol_mid is not None:
+                    route = [q_now, sol_mid.q, sol_dest.q]
+
+            self._move_joint_route(
+                arm,
+                route,
+                duration=max(0.45, _route_duration(route, speed_rad_s=1.20)),
+                phase="carry",
+                on_sample=guard_carry,
+            )
+            guard_carry()
+
+        actual = np.asarray(self.env.object_pose(obj)[0], float)
+        return {
+            "object": obj,
+            "target": target,
+            "desired": desired_obj.tolist(),
+            "actual": actual.tolist(),
+            "yaw_shift_deg": sol_dest.yaw_deg,
+            "position_error_m": float(np.linalg.norm(actual - desired_obj)),
+        }
+
+    def _can_move_bimanual_parallel(
+        self,
+        giver: str,
+        receiver: str,
+        route_g: list[np.ndarray],
+        route_r: list[np.ndarray],
+        *,
+        min_arm_gap_m: float = 0.025,
+    ) -> bool:
+        """Check across synchronized alpha in [0, 1] that both moving arms keep safe separation."""
+        try:
+            import mujoco
+            from backend.app.simulation.openarm_v2.definition import ARM_JOINTS
+            from backend.app.simulation.openarm_v2.handover import _compiled_handover_model
+            from backend.app.simulation.openarm_v2.kinematics import _arm_clearance_info
+            from backend.app.simulation.openarm_v2.scene import resolved_scene_xml
+
+            model = _compiled_handover_model(resolved_scene_xml())
+        except Exception:
+            return False
+
+        data = mujoco.MjData(model)
+        data.qpos[:] = model.key_qpos[0]
+        j_g = [mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, n) for n in ARM_JOINTS[giver]]
+        j_r = [mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, n) for n in ARM_JOINTS[receiver]]
+        idx_g = np.array([model.jnt_qposadr[j] for j in j_g])
+        idx_r = np.array([model.jnt_qposadr[j] for j in j_r])
+        root_g = int(model.jnt_bodyid[j_g[0]])
+        root_r = int(model.jnt_bodyid[j_r[0]])
+        _, geoms_g = _arm_clearance_info(mujoco, model, root_g)
+        _, geoms_r = _arm_clearance_info(mujoco, model, root_r)
+
+        c_g = joint_spline(route_g) if len(route_g) > 2 else None
+        c_r = joint_spline(route_r) if len(route_r) > 2 else None
+        rbound = model.geom_rbound
+        limit_mat = rbound[geoms_g, None] + rbound[None, geoms_r] + min_arm_gap_m
+
+        for alpha in np.linspace(0.0, 1.0, 18):
+            qg = c_g(alpha) if c_g is not None else (1.0 - alpha) * route_g[0] + alpha * route_g[-1]
+            qr = c_r(alpha) if c_r is not None else (1.0 - alpha) * route_r[0] + alpha * route_r[-1]
+            data.qpos[idx_g] = qg
+            data.qpos[idx_r] = qr
+            mujoco.mj_kinematics(model, data)
+            pos_g = data.geom_xpos[geoms_g]
+            pos_r = data.geom_xpos[geoms_r]
+            dists = np.linalg.norm(pos_g[:, None, :] - pos_r[None, :, :], axis=2)
+            # Check center-to-center distance minus conservative bounding radii
+            if np.any(dists - (rbound[geoms_g, None] + rbound[None, geoms_r]) < min_arm_gap_m):
+                gi, ri = np.nonzero(dists <= limit_mat)
+                for a_i, b_i in zip(gi.tolist(), ri.tolist()):
+                    gap = mujoco.mj_geomDistance(model, data, int(geoms_g[a_i]), int(geoms_r[b_i]), min_arm_gap_m, None)
+                    if gap < min_arm_gap_m:
+                        return False
+        return True
+
+    def _execute_bimanual_parallel(
+        self,
+        giver: str,
+        receiver: str,
+        q_g_goal: np.ndarray,
+        q_r_goal: np.ndarray,
+        obj: str,
+    ) -> None:
+        from backend.app.skills.robot_skills import SkillError
+
+        qg0 = np.asarray(self.env.arm_qpos(giver), float)
+        qr0 = np.asarray(self.env.arm_qpos(receiver), float)
+        dg = float(np.max(np.abs(q_g_goal - qg0)))
+        dr = float(np.max(np.abs(q_r_goal - qr0)))
+        duration = max(0.35, max(dg, dr) / 1.25)
+        dt = float(self.env.timestep)
+        steps = max(2, int(np.ceil(duration / dt)))
+        duration = steps * dt
+        command_steps = max(1, int(round(0.004 / dt)))
+
+        self.controller.set_gripper(receiver, False)
+        self.env.configure_motion_response(self.controller.motion_speed)
+
+        completed = False
+        try:
+            for idx in range(0, steps, command_steps):
+                if self.controller.stop_requested():
+                    raise SkillError("STOPPED", "Bimanual handover stopped")
+                frac = idx / steps
+                alpha = frac**3 * (10.0 - 15.0 * frac + 6.0 * frac**2)
+                alpha_dot = 30.0 * frac**2 * (1.0 - frac) ** 2 / duration
+                ref_g = qg0 + (q_g_goal - qg0) * alpha
+                ref_r = qr0 + (q_r_goal - qr0) * alpha
+                vel_g = (q_g_goal - qg0) * alpha_dot
+                vel_r = (q_r_goal - qr0) * alpha_dot
+                self.env.set_arm(giver, ref_g, velocities=vel_g)
+                self.env.set_arm(receiver, ref_r, velocities=vel_r)
+                self.env.step(min(command_steps, steps - idx))
+                if idx % max(command_steps, round(0.02 / dt)) == 0:
+                    self._require_hold(giver, obj)
+            completed = True
+        finally:
+            self.env.set_arm(giver, q_g_goal if completed else self.env.arm_qpos(giver))
+            self.env.set_arm(receiver, q_r_goal if completed else self.env.arm_qpos(receiver))
+
+        self.env.step(max(1, round(0.15 / dt)))
+        self._require_hold(giver, obj)
+
+    def _transport_handover(self, giver: str, obj: str, constraint: TransferConstraint, safety: SafetyConstraints) -> dict:
+        from backend.app.skills.robot_skills import SkillError
+
+        receiver = constraint.receiver
+        self._require_hold(giver, obj)
+        if self.held_object(receiver):
+            raise SkillError("HAND_OCCUPIED", f"{receiver} is already occupied")
+
+        plan = plan_minimal_handover(
+            self.env,
+            self.controller,
+            giver,
+            obj,
+            destination_hint=constraint.destination_hint,
+            upright_only=constraint.freedom.upright_only,
+        )
+        if plan is None:
+            raise SkillError("HANDOVER_UNREACHABLE", f"No q_now-anchored handover found for {giver} -> {receiver}")
+
+        qg0 = np.asarray(self.env.arm_qpos(giver), float)
+        qr0 = np.asarray(self.env.arm_qpos(receiver), float)
+        parallel_ok = self._can_move_bimanual_parallel(
+            giver, receiver, [qg0, plan.donor_q], [qr0, plan.receiver_q_standoff]
+        )
+
+        if parallel_ok:
+            self._execute_bimanual_parallel(giver, receiver, plan.donor_q, plan.receiver_q_standoff, obj)
+        else:
+            self._move_joint_route(
+                giver, [qg0, plan.donor_q], phase="handover_donor", on_sample=lambda: self._require_hold(giver, obj)
+            )
+            self.controller.wait_gripper(receiver, False, 0.35)
+            self._move_joint_route(receiver, [qr0, plan.receiver_q_standoff], phase="handover_receiver")
+
+        self.env.step(max(1, round(0.12 / self.env.timestep)))
+        self._require_hold(giver, obj)
+
+        # Re-observe actual held object position after donor arrival for exact pinch insertion
+        cube_now, cube_rot_now = self.env.object_pose(obj)
+        ee_g_now, rot_g_now = self.env.ee_pose(giver)
+        # Keep receiver orientation consistent with donor's actual arrival frame
+        rot_delta = rot_g_now @ plan.donor_rot.T
+        rec_rot = rot_delta @ plan.receiver_rot
+        rec_site_now = (
+            cube_now + rec_rot @ np.array([0.0, 0.0, plan.receiver_bias]) - rec_rot @ FINGERTIP_MIDPOINT[receiver]
+        )
+        qr_standoff = np.asarray(self.env.arm_qpos(receiver), float)
+        sol_pinch = solve_minimal_ik(
+            self.env, self.controller, receiver, rec_site_now, rec_rot, q_now=qr_standoff
+        )
+        q_rec_pinch = sol_pinch.q if sol_pinch is not None else plan.receiver_q_pinch
+        # Add 1 Cartesian midpoint so open fingers approach linearly onto the cube faces
+        mid_site = 0.5 * (self.env.ee_pose(receiver)[0] + rec_site_now)
+        sol_mid = solve_minimal_ik(
+            self.env, self.controller, receiver, mid_site, rec_rot, q_now=0.5 * (qr_standoff + q_rec_pinch)
+        )
+        insert_route = [qr_standoff, sol_mid.q, q_rec_pinch] if sol_mid is not None else [qr_standoff, q_rec_pinch]
+
+        cube_before_insert = cube_now.copy()
+        self._move_joint_route(
+            receiver,
+            insert_route,
+            duration=max(0.45, _route_duration(insert_route, speed_rad_s=0.80)),
+            trajectory_speed=0.65,
+            phase="handover_insert",
+            on_sample=lambda: self._require_hold(giver, obj),
+        )
+        disp = float(np.linalg.norm(self.env.object_pose(obj)[0] - cube_before_insert))
+        if disp > 0.008:
+            raise SkillError("HANDOVER_APPROACH_COLLISION", f"Receiver displaced held {obj} by {disp*1000:.1f} mm")
+
+        self.controller.wait_gripper(receiver, True, 0.55)
+        if not self.env.pinch_established(obj, receiver):
+            for retry in range(3):
+                self.controller.wait_gripper(receiver, False, 0.30)
+                cube_r, _ = self.env.object_pose(obj)
+                site_r = cube_r + rec_rot @ np.array([0.0, 0.0, plan.receiver_bias]) - rec_rot @ FINGERTIP_MIDPOINT[receiver]
+                adj = rec_rot @ np.array([0.0, 0.0, 0.003 * (retry + 1)])
+                sol_adj = solve_minimal_ik(
+                    self.env, self.controller, receiver, site_r + adj, rec_rot, q_now=self.env.arm_qpos(receiver)
+                )
+                if sol_adj is not None:
+                    self._move_joint_route(receiver, [self.env.arm_qpos(receiver), sol_adj.q], duration=0.25, phase="handover_adjust")
+                self.controller.wait_gripper(receiver, True, 0.55)
+                if self.env.pinch_established(obj, receiver):
+                    break
+
+        if not self.env.pinch_established(obj, receiver):
+            raise SkillError("HANDOVER_NO_RECEIVER_PINCH", f"{receiver} failed to pinch {obj}")
+
+        # Release donor & withdraw cleanly
+        self.controller.wait_gripper(giver, False, 0.35)
+        donor_ee, donor_rot = self.env.ee_pose(giver)
+        qg_cur = np.asarray(self.env.arm_qpos(giver), float)
+        sol_wd = solve_minimal_ik(
+            self.env, self.controller, giver, donor_ee + donor_rot[:, 2] * 0.075, donor_rot, q_now=qg_cur
+        )
+        if sol_wd is not None:
+            self._move_joint_route(giver, [qg_cur, sol_wd.q], duration=0.35, phase="handover_withdraw")
+        if self.env.object_contacts(obj, giver):
+            raise SkillError("HANDOVER_DONOR_CONTACT", f"{giver} still touches {obj}")
+
+        self._require_hold(receiver, obj)
+        before_lift = self.env.object_pose(obj)[0].copy()
+        ee_rec, rot_rec = self.env.ee_pose(receiver)
+        qr_hold = np.asarray(self.env.arm_qpos(receiver), float)
+        sol_verify = solve_minimal_ik(
+            self.env, self.controller, receiver, ee_rec + np.array([0.0, 0.0, 0.025]), rot_rec, q_now=qr_hold
+        )
+        if sol_verify is not None:
+            self._move_joint_route(
+                receiver, [qr_hold, sol_verify.q], duration=0.30, phase="handover_verify",
+                on_sample=lambda: self._require_hold(receiver, obj),
+            )
+        rose = float(self.env.object_pose(obj)[0][2] - before_lift[2])
+        if rose < 0.012:
+            raise SkillError("HANDOVER_LOST", f"{obj} did not follow {receiver} lift ({rose*1000:.1f} mm)")
+
+        return {
+            "object": obj,
+            "giver": giver,
+            "receiver": receiver,
+            "meeting": plan.meeting_name,
+            "parallel_staging": parallel_ok,
+            "coupled_residual": plan.coupled_residual,
+            "object_rose_m": rose,
+        }
+
+    def _transport_pour(self, arm: str, obj: str, constraint: PourConstraint, safety: SafetyConstraints) -> dict:
+        """Closed-loop fluid pouring from first-principles hydrostatics, ballistic jet aiming, and fluid_state() servo.
+
+        Computes spillover onset angle from vessel cavity geometry + remaining liquid volume,
+        aims the parabolic exit stream inside the target cavity, bounds angular rate to the first
+        slosh natural mode, regulates flow rate dynamically, and closes smoothly before overshoot.
+        """
+        from backend.app.body.fluid import FluidPourModel, VesselProfile
+        from backend.app.skills.robot_skills import SkillError
+        from backend.app.simulation.genesis_backend.wine import BOTTLE_START, vessel_clearance
+
+        self._require_hold(arm, obj)
+        target = constraint.target_vessel
+        initial = self.env.fluid_state()
+        if initial["spilled_ml"] > constraint.max_spill_ml:
+            raise SkillError("SCENE_HAS_SPILL", "Scene already exceeds spill limit")
+        if initial["bottle_ml"] < constraint.target_volume_ml + 2.0:
+            raise SkillError("INSUFFICIENT_LIQUID", "Bottle has insufficient liquid")
+
+        baseline_glass = float(initial["glass_ml"])
+        initial_bottle = float(initial["bottle_ml"])
+        initial_spill = float(initial["spilled_ml"])
+        bp0, br0 = self.env.object_pose(obj)
+        ee0, er0 = self.env.ee_pose(arm)
+        rel_pos = br0.T @ (ee0 - bp0)
+        rel_rot = br0.T @ er0
+
+        rim = np.asarray(self.env.zone_position(target), float)
+        gp, gr = self.env.object_pose(target)
+
+        try:
+            b_init = np.asarray(self.env.object_bounds(obj), float)
+            down_extent = max(0.04, float(bp0[2] - b_init[0][2]))
+            rad_extent = max(0.02, 0.5 * float(max(b_init[1][0] - b_init[0][0], b_init[1][1] - b_init[0][1])))
+        except Exception:
+            down_extent, rad_extent = 0.085, 0.027
+        table_z = float(getattr(self.env, "table_height", 1.006))
+
+        wine_world = getattr(self.env, "_wine", None)
+        p_size = float(getattr(wine_world, "particle_size", 0.0035))
+        if obj == "wine_bottle":
+            vessel_profile = VesselProfile.wine_bottle(particle_size=p_size)
+        else:
+            vessel_profile = VesselProfile.from_bounds(b_init[0], b_init[1], bp0, particle_size=p_size)
+        mouth_local = vessel_profile.mouth_local.copy()
+
+        if target == "wine_glass":
+            target_inner_r = 0.01898  # 0.65 * 0.0292 from glass_collision rim profile
+        else:
+            try:
+                tb = np.asarray(self.env.object_bounds(target), float)
+                target_inner_r = max(0.010, 0.45 * float(min(tb[1][0] - tb[0][0], tb[1][1] - tb[0][1])))
+            except Exception:
+                target_inner_r = 0.018
+
+        fluid_model = FluidPourModel(vessel_profile, target_inner_radius_m=target_inner_r)
+        onset0 = fluid_model.spillover_onset_angle_deg(initial_bottle)
+        max_omega_deg_s, max_alpha_deg_s2 = fluid_model.slosh_angular_limits()
+        target_flow_ml_s = min(8.0, max(3.5, 0.35 * constraint.target_volume_ml))
+
+        def _env_sim_time() -> float:
+            return float(self.env.sim_time) if hasattr(self.env, "sim_time") else float(self.env.frame().sim_time)
+
+        # Pour direction in world XY: bottle tips toward the receiving glass from the holder's side
+        side_sign = 1.0 if bp0[1] >= rim[1] else -1.0
+        trace = [
+            {
+                "phase": "held",
+                "sim_time": _env_sim_time(),
+                "predicted_onset_deg": round(onset0, 2),
+                "slosh_max_omega_deg_s": round(max_omega_deg_s, 2),
+                **initial,
+            }
+        ]
+
+        def check_clearance(origin: np.ndarray, rot: np.ndarray) -> float:
+            if obj == "wine_bottle" and target == "wine_glass":
+                return float(vessel_clearance(origin, rot, gp, gr))
+            gb = np.asarray(self.env.object_bounds(target), float)
+            mouth_w = origin + rot @ mouth_local
+            return float(np.linalg.norm(mouth_w - np.clip(mouth_w, gb[0], gb[1])))
+
+        def compute_pour_pose(
+            angle_deg: float,
+            bottle_ml_now: float,
+            *,
+            closing: bool = False,
+            lateral_extra: float = 0.0,
+        ) -> tuple[np.ndarray, np.ndarray, float]:
+            rad = np.deg2rad(angle_deg)
+            rot = Rotation.from_rotvec(np.array([side_sign * rad, 0.0, 0.0])).as_matrix() @ br0
+            lip_z = 0.020 if closing else 0.016
+            catch_depth = 0.008  # target catching plane slightly below glass rim
+            drop_h = lip_z + catch_depth
+            lat = fluid_model.recommended_mouth_offset_xy(
+                angle_deg, bottle_ml_now, drop_h, closing=closing
+            ) + lateral_extra
+            mouth = np.array([rim[0], rim[1] + side_sign * lat, rim[2] + lip_z], dtype=float)
+            origin = mouth - rot @ mouth_local
+            cos_t = abs(float(rot[2, 2]))
+            sin_t = float(np.sqrt(max(0.0, 1.0 - cos_t * cos_t)))
+            min_origin_z = table_z + 0.015 + down_extent * cos_t + rad_extent * sin_t
+            if origin[2] < min_origin_z:
+                origin[2] = min_origin_z
+            req_clr = max(constraint.min_vessel_clearance_m, 0.008)
+            clr = check_clearance(origin, rot)
+            for _ in range(25):
+                if clr >= req_clr:
+                    break
+                origin[2] += 0.004
+                clr = check_clearance(origin, rot)
+            return origin, rot, clr
+
+        def _attach_trace_and_raise(err: SkillError) -> None:
+            final = self.env.fluid_state()
+            ev = dict(getattr(err, "evidence", {}) or {})
+            ev["fluid_trace"] = trace
+            ev["final_liquid"] = final
+            if wine_world is not None:
+                try:
+                    pts_now = wine_world.liquid.get_particles_pos().cpu().numpy().astype(float)
+                    active_now = wine_world.liquid.get_particles_active().cpu().numpy().astype(bool)
+                    gp_w, _ = wine_world.pose(wine_world.glass)
+                    low_pts = pts_now[active_now & (pts_now[:, 2] < gp_w[2] + 0.04)]
+                    ev["spilled_particles_sample"] = np.round(low_pts[:16], 4).tolist()
+                except Exception:
+                    pass
+            err.evidence = ev
+            raise err
+
+        def _record_fluid(phase: str, angle_deg: float, clr_m: float | None = None) -> dict:
+            fluid = self.env.fluid_state()
+            fst = fluid_model.predict_jet_carry(angle_deg, fluid["bottle_ml"], 0.024)
+            row = {
+                "phase": phase,
+                "sim_time": _env_sim_time(),
+                "tilt_deg": round(float(angle_deg), 2),
+                "onset_deg": round(fst.onset_deg, 2),
+                "pred_head_mm": round(fst.head_m * 1000.0, 2),
+                "pred_flow_ml_s": round(fst.est_flow_ml_s, 2),
+                "pred_carry_mm": round(fst.jet_carry_m * 1000.0, 2),
+                **fluid,
+            }
+            if clr_m is not None:
+                row["vessel_clearance_mm"] = clr_m * 1000.0
+            trace.append(row)
+            logger.info(
+                "pour %s (%.1f deg, onset=%.1f): sim=%.2fs bottle=%.2f glass=%.2f flight=%.2f spill=%.3f",
+                phase,
+                angle_deg,
+                fst.onset_deg,
+                row["sim_time"],
+                fluid["bottle_ml"],
+                fluid["glass_ml"],
+                fluid["in_flight_ml"],
+                fluid["spilled_ml"],
+            )
+            return fluid
+
+        def drive_vessel(origin: np.ndarray, rot: np.ndarray, phase: str, duration: float, angle_deg: float):
+            self._require_hold(arm, obj)
+            q_cur = np.asarray(self.env.arm_qpos(arm), float)
+            ee_target = origin + rot @ rel_pos
+            er_target = rot @ rel_rot
+            sol = solve_minimal_ik(self.env, self.controller, arm, ee_target, er_target, q_now=q_cur)
+            if sol is None:
+                _attach_trace_and_raise(SkillError("IK_FAILURE", f"Pour pose unreachable during {phase}"))
+            self._move_joint_route(
+                arm,
+                [q_cur, sol.q],
+                duration=duration,
+                trajectory_speed=0.85,
+                phase=phase,
+                on_sample=lambda: self._require_hold(arm, obj),
+            )
+            bp_m, br_m = self.env.object_pose(obj)
+            clr_m = check_clearance(bp_m, br_m)
+            if clr_m < 0.0:
+                _attach_trace_and_raise(
+                    SkillError("VESSEL_COLLISION", f"Bottle/glass clearance {clr_m*1000:.2f} mm during {phase}")
+                )
+            return _record_fluid(phase, angle_deg, clr_m)
+
+        def drive_vessel_spline(poses: list[tuple[np.ndarray, np.ndarray]], phase: str, duration: float, angle_deg: float) -> dict:
+            self._require_hold(arm, obj)
+            q_cur = np.asarray(self.env.arm_qpos(arm), float)
+            route = [q_cur]
+            for origin, rot in poses:
+                sol = solve_minimal_ik(
+                    self.env, self.controller, arm, origin + rot @ rel_pos, rot @ rel_rot, q_now=route[-1]
+                )
+                if sol is None:
+                    _attach_trace_and_raise(SkillError("IK_FAILURE", f"Pour spline unreachable during {phase}"))
+                route.append(sol.q)
+            self._move_joint_route(
+                arm,
+                route,
+                duration=duration,
+                trajectory_speed=0.85,
+                phase=phase,
+                on_sample=lambda: self._require_hold(arm, obj),
+            )
+            bp_m, br_m = self.env.object_pose(obj)
+            clr_m = check_clearance(bp_m, br_m)
+            if clr_m < 0.0:
+                _attach_trace_and_raise(
+                    SkillError("VESSEL_COLLISION", f"Bottle/glass clearance {clr_m*1000:.2f} mm during {phase}")
+                )
+            return _record_fluid(phase, angle_deg, clr_m)
+
+        # 1) Move smoothly upright to safe pre-pour stance beside/above glass rim
+        stage_pos = np.array([rim[0], bp0[1], max(bp0[2], table_z + down_extent + 0.025)], dtype=float)
+        drive_vessel(stage_pos, br0, "clear_table", 0.90, 0.0)
+        o0, r0, _ = compute_pour_pose(0.0, initial_bottle)
+        drive_vessel(o0, r0, "pre_pour_align", 0.70, 0.0)
+
+        # 2) Hydrostatic pre-onset approach + closed-loop flow regulation
+        prev_t = _env_sim_time()
+        prev_bottle = initial_bottle
+        flow_rate = 0.0
+        angle = 0.0
+        target_reached = False
+        deadline = time.monotonic() + max(480.0, 280.0 + 10.0 * constraint.target_volume_ml)
+
+        def check_fluid(fluid: dict, cur_angle: float) -> tuple[bool, float]:
+            nonlocal prev_t, prev_bottle, flow_rate
+            if fluid["spilled_ml"] - initial_spill > constraint.max_spill_ml:
+                _attach_trace_and_raise(
+                    SkillError("POUR_SPILL", f"Spilled {fluid['spilled_ml']:.3f} mL > {constraint.max_spill_ml} mL")
+                )
+            now = _env_sim_time()
+            dt_obs = now - prev_t
+            if dt_obs > 1e-6:
+                inst_flow = max(0.0, (prev_bottle - fluid["bottle_ml"]) / dt_obs)
+                flow_rate = 0.5 * flow_rate + 0.5 * inst_flow
+                prev_t, prev_bottle = now, fluid["bottle_ml"]
+            arriving = (fluid["glass_ml"] - baseline_glass) + fluid["in_flight_ml"]
+            reserve = fluid_model.adaptive_closing_reserve_ml(
+                cur_angle,
+                fluid["bottle_ml"],
+                flow_rate,
+                fluid["in_flight_ml"],
+                constraint.target_volume_ml,
+                close_rate_deg_s=max(25.0, max_omega_deg_s * 1.4),
+            )
+            return arriving >= constraint.target_volume_ml - reserve, arriving
+
+        # Phase A1: smooth spline from 0 deg to just below calculated spillover onset (onset0 - 4 deg)
+        pre_onset = float(np.clip(onset0 - 4.0, 20.0, 110.0))
+        n_ramp = max(4, int(round(pre_onset / 16.0)))
+        ramp_angles = np.linspace(0.0, pre_onset, n_ramp + 1)[1:].tolist()
+        ramp_poses = [compute_pour_pose(a, initial_bottle)[:2] for a in ramp_angles]
+        # Slosh-safe ramp duration: bulk rotation at ~38 deg/s + slow entry near onset
+        ramp_dur = max(1.6, pre_onset / max(max_omega_deg_s * 1.5, 28.0))
+        fluid = drive_vessel_spline(ramp_poses, f"tilt_pre_onset_{pre_onset:.1f}", ramp_dur, pre_onset)
+        angle = pre_onset
+        target_reached, arriving = check_fluid(fluid, angle)
+
+        # Phase A2: physics-guided tilt steps & active flow-rate regulation
+        max_tilt = min(145.0, onset0 + 42.0)
+        while angle < max_tilt and not target_reached:
+            if self.controller.stop_requested():
+                _attach_trace_and_raise(SkillError("STOPPED", "Pour stopped"))
+            if time.monotonic() > deadline:
+                _attach_trace_and_raise(SkillError("POUR_TIMEOUT", "Pour wall-clock timeout"))
+
+            outflow = initial_bottle - fluid["bottle_ml"]
+            if not (outflow > 0.35 or fluid["in_flight_ml"] > 0.25 or arriving > 0.25):
+                head_now = fluid_model.hydrostatic_head_m(angle, fluid["bottle_ml"])
+                step_deg = 3.0 if head_now < 0.002 else 2.5
+                angle = min(max_tilt, angle + step_deg)
+                step_dur = max(0.16, step_deg / max(12.0, max_omega_deg_s * 0.8))
+                o_t, r_t, _ = compute_pour_pose(angle, fluid["bottle_ml"])
+                fluid = drive_vessel(o_t, r_t, f"tilt_{angle:.1f}", step_dur, angle)
+                target_reached, arriving = check_fluid(fluid, angle)
+                if target_reached:
+                    break
+                outflow = initial_bottle - fluid["bottle_ml"]
+
+            if outflow > 0.35 or fluid["in_flight_ml"] > 0.25 or arriving > 0.25:
+                hold_steps = max(1, int(round(0.04 / self.env.timestep)))
+                idle_checks = 0
+                for _ in range(90):
+                    if self.controller.stop_requested():
+                        _attach_trace_and_raise(SkillError("STOPPED", "Pour stopped"))
+                    if time.monotonic() > deadline:
+                        _attach_trace_and_raise(SkillError("POUR_TIMEOUT", "Pour wall-clock timeout"))
+                    self.env.step(hold_steps)
+                    self._require_hold(arm, obj)
+                    fluid = self.env.fluid_state()
+                    target_reached, arriving = check_fluid(fluid, angle)
+                    if target_reached:
+                        break
+                    onset_live = fluid_model.spillover_onset_angle_deg(fluid["bottle_ml"])
+                    remaining_ml = constraint.target_volume_ml - arriving
+                    low_flow_thresh = 1.2 if remaining_ml <= 2.5 else max(2.2, 0.45 * target_flow_ml_s)
+                    if flow_rate > target_flow_ml_s + 2.5 and angle > onset_live - 2.0:
+                        angle = max(onset_live - 2.0, angle - 2.0)
+                        o_b, r_b, _ = compute_pour_pose(angle, fluid["bottle_ml"])
+                        fluid = drive_vessel(o_b, r_b, f"ease_{angle:.1f}", 0.14, angle)
+                        target_reached, arriving = check_fluid(fluid, angle)
+                        if target_reached:
+                            break
+                        idle_checks = 0
+                    elif flow_rate < low_flow_thresh and (
+                        fluid["in_flight_ml"] < 0.25 or flow_rate < 1.2 or remaining_ml > 3.5
+                    ):
+                        idle_checks += 1
+                        if idle_checks >= 4:
+                            # Remaining volume drained -> spillover onset angle increased; step past it
+                            step_deg = max(2.0, min(4.0, (onset_live + 6.0) - angle))
+                            angle = min(max_tilt, angle + step_deg)
+                            o_t, r_t, _ = compute_pour_pose(angle, fluid["bottle_ml"])
+                            fluid = drive_vessel(o_t, r_t, f"re_tilt_{angle:.1f}", 0.16, angle)
+                            target_reached, arriving = check_fluid(fluid, angle)
+                            break
+                    else:
+                        idle_checks = 0
+
+        # 3) Slosh-bounded stream cut-off keeping mouth inside rim shadow until flow ceases
+        fluid = _record_fluid("stop_flow", angle)
+        onset_end = fluid_model.spillover_onset_angle_deg(fluid["bottle_ml"])
+        close_waypoints = [
+            max(0.0, onset_end - 8.0),
+            max(0.0, onset_end - 28.0),
+            max(0.0, min(45.0, onset_end - 48.0)),
+        ]
+        for ca in close_waypoints:
+            if ca < angle - 1.5:
+                bottle_now = self.env.fluid_state()["bottle_ml"]
+                oc, rc, _ = compute_pour_pose(ca, bottle_now, closing=True)
+                dur_c = max(0.20, (angle - ca) / max(30.0, max_omega_deg_s * 1.6))
+                fluid = drive_vessel(oc, rc, f"close_{ca:.1f}", dur_c, ca)
+                angle = ca
+        oc_side, rc_side, _ = compute_pour_pose(min(angle, 40.0), fluid["bottle_ml"], closing=True, lateral_extra=0.06)
+        fluid = drive_vessel(oc_side, rc_side, "close_clear", 0.24, min(angle, 40.0))
+        oc_up, rc_up, _ = compute_pour_pose(0.0, fluid["bottle_ml"], closing=True, lateral_extra=0.06)
+        drive_vessel(oc_up, rc_up, "close_upright", 0.28, 0.0)
+
+        # 4) Return bottle upright to starting pose cleanly outside the glass and release
+        if constraint.upright_return:
+            ret_target = BOTTLE_START if obj == "wine_bottle" else bp0
+            bp_cur, _ = self.env.object_pose(obj)
+            side_clear = np.array([rim[0], ret_target[1], max(float(bp_cur[2]), float(ret_target[2] + 0.025))], dtype=float)
+            drive_vessel(side_clear, br0, "return_side", 0.55, 0.0)
+            drive_vessel(ret_target + np.array([0.0, 0.0, 0.025]), br0, "return_above", 0.55, 0.0)
+            drive_vessel(ret_target, br0, "return_seat", 0.40, 0.0)
+
+        self.controller.wait_gripper(arm, False, 0.40)
+        # Minimal retreat away from bottle neck
+        q_rel = np.asarray(self.env.arm_qpos(arm), float)
+        ee_rel, rot_rel = self.env.ee_pose(arm)
+        sol_ret = solve_minimal_ik(
+            self.env, self.controller, arm, ee_rel + rot_rel[:, 2] * 0.075 + np.array([0.0, 0.0, 0.03]), rot_rel, q_now=q_rel
+        )
+        if sol_ret is not None:
+            self._move_joint_route(arm, [q_rel, sol_ret.q], duration=0.40, phase="pour_retreat")
+
+        # Settle until in-flight droplets finish landing (up to 0.8s sim time)
+        settle_chunk = max(1, int(round(0.08 / self.env.timestep)))
+        for _ in range(10):
+            self.env.step(settle_chunk)
+            st = self.env.fluid_state()
+            if st["in_flight_ml"] == 0.0 and self.env.object_linear_speed(obj) < 0.015:
+                break
+
+        final = self.env.fluid_state()
+        poured = float(final["glass_ml"] - baseline_glass)
+        spilled = float(final["spilled_ml"])
+        tol = max(3.0, constraint.target_volume_ml * 0.25)
+        if (
+            not final["finite"]
+            or abs(poured - constraint.target_volume_ml) > tol
+            or spilled > constraint.max_spill_ml
+            or final["in_flight_ml"] != 0.0
+        ):
+            _attach_trace_and_raise(
+                SkillError(
+                    "POUR_NOT_REACHED",
+                    f"Measured {poured:.3f} mL in glass, {spilled:.3f} mL spilled, {final['in_flight_ml']:.3f} mL in flight",
+                )
+            )
+        if self.env.object_contacts(obj):
+            _attach_trace_and_raise(SkillError("BOTTLE_NOT_RELEASED", f"{obj} still touches gripper after pour"))
+        _record_fluid("settled", 0.0)
+        bp_fin, br_fin = self.env.object_pose(obj)
+        upright_err = float(np.arccos(np.clip(br_fin[2, 2], -1.0, 1.0)))
+        ret_ref = BOTTLE_START if obj == "wine_bottle" else bp0
+        return_err = float(np.linalg.norm(bp_fin - ret_ref))
+        min_clr = min(
+            (row["vessel_clearance_mm"] for row in trace if "vessel_clearance_mm" in row),
+            default=0.0,
+        )
+        return {
+            "object": obj,
+            "target": target,
+            "requested_ml": constraint.target_volume_ml,
+            "poured_ml": poured,
+            "spilled_ml": spilled,
+            "additional_spilled_ml": spilled - initial_spill,
+            "tolerance_ml": tol,
+            "initial_liquid": initial,
+            "final_liquid": final,
+            "fluid_trace": trace,
+            "minimum_vessel_clearance_mm": min_clr,
+            "bottle_released": True,
+            "bottle_returned": bool(upright_err <= 0.12 and return_err <= 0.025),
+            "bottle_upright_error_rad": upright_err,
+            "bottle_return_error_m": return_err,
+        }
+
+    # -- Primitive 4: release_contact -----------------------------------------
+
+    def release_contact(
+        self,
+        arm: str,
+        obj: str | None = None,
+        *,
+        retreat_dist_m: float = 0.06,
+        safety: SafetyConstraints | None = None,
+    ) -> dict:
+        from backend.app.skills.robot_skills import SkillError
+
+        safety = safety or SafetyConstraints()
+        pos_before = self.env.object_pose(obj)[0].copy() if obj else None
+        self.controller.wait_gripper(arm, False, 0.35)
+        if obj and self.env.object_contacts(obj, arm):
+            self.env.step(max(1, round(0.05 / self.env.timestep)))
+        q_now = np.asarray(self.env.arm_qpos(arm), float)
+        ee_now, rot_now = self.env.ee_pose(arm)
+        retreat_target = ee_now + rot_now[:, 2] * retreat_dist_m + np.array([0.0, 0.0, 0.035])
+        sol_ret = solve_minimal_ik(
+            self.env, self.controller, arm, retreat_target, rot_now, q_now=q_now, free_z_rot=False
+        )
+        if sol_ret is None:
+            sol_ret = solve_minimal_ik(
+                self.env, self.controller, arm, retreat_target, rot_now, q_now=q_now, free_z_rot=True
+            )
+        if sol_ret is not None:
+            self._move_joint_route(
+                arm,
+                [q_now, sol_ret.q],
+                duration=max(0.28, _route_duration([q_now, sol_ret.q])),
+                phase="release_retreat",
+            )
+        if obj and self.env.object_contacts(obj, arm):
+            raise SkillError("RELEASE_CONTACT_REMAINING", f"{arm} still touches {obj} after retreat")
+        return {
+            "arm": arm,
+            "object": obj,
+            "position_before": None if pos_before is None else pos_before.tolist(),
+        }
+
+    # -- Safe idle retreat (returns cleanly to model_home or safe upright park) --
+
+    def safe_retreat_empty_arms(
+        self,
+        *,
+        arms: Sequence[str] | None = None,
+        min_clearance_m: float = 0.040,
+        target_clearance_m: float = 0.015,
+        prefer_home: bool = True,
+    ) -> dict:
+        from backend.app.skills.robot_skills import SkillError
+
+        target_arms = tuple(arms) if arms is not None else ("left", "right")
+        held_objs = {self.held_object(s) for s in ("left", "right")}
+        stationary = {}
+        try:
+            for name in self._object_names():
+                if name not in held_objs:
+                    stationary[name] = np.asarray(self.env.object_pose(name)[0], float).copy()
+        except Exception:
+            stationary = {}
+
+        def guard_retreat():
+            for name, ref_pos in stationary.items():
+                disp = float(np.linalg.norm(np.asarray(self.env.object_pose(name)[0], float) - ref_pos))
+                if disp > 0.005:
+                    err = SkillError("PARK_COLLISION", f"Empty-arm retreat disturbed {name} by {disp*1000:.1f} mm")
+                    err.evidence = {"object": name, "displacement_m": disp, "phase": "safe_retreat"}
+                    raise err
+
+        results = []
+        for arm in target_arms:
+            if self.held_object(arm):
+                results.append({"arm": arm, "success": True, "skipped": "holding_object"})
+                continue
+            route, effort, mode = plan_minimal_safe_retreat(
+                self.env,
+                self.controller,
+                arm,
+                min_clearance_m=min_clearance_m,
+                target_clearance_m=target_clearance_m,
+                prefer_home=prefer_home,
+            )
+            if len(route) >= 2 and np.max(np.abs(route[-1] - route[0])) > 1e-3:
+                self._move_joint_route(
+                    arm,
+                    route,
+                    duration=max(0.35, _route_duration(route)),
+                    phase=f"safe_retreat_{mode}",
+                    on_sample=guard_retreat if stationary else None,
+                )
+                if stationary:
+                    guard_retreat()
+            results.append({"arm": arm, "success": True, "mode": mode, "effort_l1_rad": round(effort, 3)})
+        return {"success": True, "arms": results}
+
+    # -- High-level BodyGoal execution ----------------------------------------
+
+    def run_goals(self, goals: list[BodyGoal], *, emit=None, should_stop=None) -> list[dict]:
+        """Execute a sequence of Brain BodyGoals using the 4 Body primitives."""
+        records: list[dict] = []
+        for idx, goal in enumerate(goals):
+            if should_stop and should_stop():
+                break
+            started = time.perf_counter()
+            if goal.kind == "place":
+                res = self._execute_place_goal(goal)
+                skill_name = "move_to_target"
+            elif goal.kind == "pour":
+                res = self._execute_pour_goal(goal)
+                skill_name = "pour_liquid"
+            elif goal.kind == "handover":
+                arm = goal.arm or self._owner_of(goal.obj)
+                rec = goal.receiver or ("right" if arm == "left" else "left")
+                res = self.transport_constrained(arm, goal.obj, TransferConstraint(receiver=rec, freedom=goal.freedom), goal.safety)
+                skill_name = "handover_object"
+            elif goal.kind == "hold":
+                arm = goal.arm or self._choose_arm_for_object(goal.obj)
+                if self.held_object(arm) != goal.obj:
+                    res = self.engage_contact(arm, goal.obj, goal.freedom, goal.safety)
+                else:
+                    res = {"arm": arm, "object": goal.obj, "already_held": True}
+                skill_name = "grasp_object"
+            elif goal.kind == "safe_retreat":
+                target_arms = (goal.arm,) if goal.arm in {"left", "right"} else None
+                res = self.safe_retreat_empty_arms(arms=target_arms, target_clearance_m=0.015, prefer_home=True)
+                skill_name = "park_empty_arm"
+            else:
+                raise ValueError(f"Unsupported BodyGoal kind: {goal.kind}")
+
+            records.append(
+                {
+                    "skill": skill_name,
+                    "goal_kind": goal.kind,
+                    "arm": res.get("receiver") or res.get("arm") or goal.arm or "left",
+                    "object": goal.obj,
+                    "target": goal.target,
+                    "action_index": goal.action_index if goal.action_index is not None else idx,
+                    "success": True,
+                    "duration": time.perf_counter() - started,
+                    **res,
+                }
+            )
+        return records
+
+    def _owner_of(self, obj: str | None) -> str | None:
+        if obj is None:
+            return None
+        return next((s for s in ("left", "right") if self.env.pinch_established(obj, s)), None)
+
+    def _choose_arm_for_object(self, obj: str) -> str:
+        owner = self._owner_of(obj)
+        if owner:
+            return owner
+        pos, _ = self.env.object_pose(obj)
+        return "left" if pos[1] >= 0.0 else "right"
+
+    def _choose_arm_for_target(self, target: str) -> str:
+        try:
+            pos = np.asarray(self.env.zone_position(target), float)
+        except Exception:
+            pos = np.asarray(self.env.object_pose(target)[0], float)
+        return "left" if pos[1] >= 0.0 else "right"
+
+    def _execute_place_goal(self, goal: BodyGoal) -> dict:
+        obj = goal.obj
+        target = goal.target
+        assert obj and target
+        holder = self._owner_of(obj)
+        pick_arm = goal.arm or holder or self._choose_arm_for_object(obj)
+        place_arm = goal.receiver or self._choose_arm_for_target(target)
+
+        # Check if pick_arm can actually reach target directly with generous joint margin & clear corridor
+        if goal.relation != "in":
+            from backend.app.skills.spatial_placement import relative_destination
+
+            dest_pos = np.asarray(
+                relative_destination(self.env, obj, target, goal.relation, pick_arm, goal.distance_cm),
+                dtype=float,
+            )
+            direct_target = dest_pos
+            direct_kwargs = {
+                "obj_center": dest_pos,
+                "pos_offset_in_rot": FINGERTIP_MIDPOINT[pick_arm],
+            }
+        else:
+            try:
+                dest_pos = np.asarray(self.env.zone_position(target), float)
+            except Exception:
+                dest_pos = np.asarray(self.env.object_pose(target)[0], float)
+            direct_target = np.array([dest_pos[0], dest_pos[1], RELEASE_HEIGHT])
+            direct_kwargs = {}
+
+        direct_ok = False
+        if goal.receiver is None:
+            if pick_arm == place_arm:
+                direct_ok = True
+            else:
+                # Test if pick_arm can reach destination with free_z_rot & comfortable margin
+                q_pick = np.asarray(self.env.arm_qpos(pick_arm), float)
+                sol_direct = solve_minimal_ik(
+                    self.env,
+                    self.controller,
+                    pick_arm,
+                    direct_target,
+                    _grasp_rotation_for_yaw(0.0),
+                    q_now=q_pick,
+                    free_z_rot=goal.freedom.free_z_rot,
+                    limit_margin=0.12,
+                    **direct_kwargs,
+                )
+                if sol_direct is not None and sol_direct.effort_l1 < 4.5:
+                    clear_route, _ = plan_minimal_transit(
+                        self.env,
+                        self.controller,
+                        pick_arm,
+                        sol_direct.q,
+                        q_start=q_pick,
+                        objects={name: self.env.object_pose(name) for name in self._object_names() if name != obj},
+                        min_clearance_m=goal.safety.min_obstacle_clearance_m,
+                        allow_clearance_exit=True,
+                    )
+                    direct_ok = clear_route is not None
+
+        if not holder:
+            self.engage_contact(pick_arm, obj, goal.freedom, goal.safety)
+            holder = pick_arm
+
+        handover_info = None
+        if not direct_ok and holder != place_arm:
+            handover_info = self.transport_constrained(
+                holder,
+                obj,
+                TransferConstraint(receiver=place_arm, destination_hint=dest_pos, freedom=goal.freedom),
+                goal.safety,
+            )
+            holder = place_arm
+
+        placed = self.transport_constrained(
+            holder,
+            obj,
+            PlaceConstraint(target=target, relation=goal.relation, distance_cm=goal.distance_cm, freedom=goal.freedom),
+            goal.safety,
+        )
+        released = self.release_contact(holder, obj, safety=goal.safety)
+        return {
+            **placed,
+            "arm": holder,
+            "handover": handover_info,
+            "released": released,
+        }
+
+    def _execute_pour_goal(self, goal: BodyGoal) -> dict:
+        obj = goal.obj or "wine_bottle"
+        target = goal.target or "wine_glass"
+        holder = self._owner_of(obj)
+        arm = goal.arm or holder or self._choose_arm_for_object(obj)
+        if not holder:
+            self.engage_contact(arm, obj, PoseFreedom(free_z_rot=True, symmetric_faces=0), goal.safety)
+        poured = self.transport_constrained(
+            arm,
+            obj,
+            PourConstraint(
+                target_vessel=target,
+                target_volume_ml=goal.volume_ml,
+                max_spill_ml=goal.max_spill_ml,
+                upright_return=goal.upright_return,
+            ),
+            goal.safety,
+        )
+        return {"arm": arm, **poured}
