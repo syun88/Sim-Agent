@@ -310,9 +310,8 @@ class WineWorld:
             sph._vsh_nbr_cnt = qd.field(gs.qd_int, shape=(n_p,))
             sph._vsh_nbr_idx = qd.field(gs.qd_int, shape=(n_p, MAX_NBR))
             sph._vsh_ref_pos = qd.Vector.field(3, dtype=gs.qd_float, shape=(n_p,))
-            sph._vsh_max_disp_sq = qd.field(gs.qd_float, shape=(1,))
+            sph._vsh_needs_rebuild = qd.field(gs.qd_int, shape=(1,))
             sph._vsh_overflow = qd.field(gs.qd_int, shape=(1,))
-            sph._openarm_rebuild_disp_sq = rebuild_disp_sq
 
             info_np = sph.particles_info.to_numpy()
             uniform_keys = ("rho", "mass", "stiffness", "exponent", "mu", "gamma")
@@ -334,7 +333,7 @@ class WineWorld:
                 self_s._vsh_slot_start.fill(0)
                 self_s._vsh_cur_cnt[0] = 0
                 self_s._vsh_overflow[0] = 0
-                self_s._vsh_max_disp_sq[0] = 0.0
+                self_s._vsh_needs_rebuild[0] = 0
                 self_s.particles_ng_reordered.active.fill(False)
 
                 for i_p in range(n_p):
@@ -395,7 +394,7 @@ class WineWorld:
                 self_s._vsh_slot_start.fill(0)
                 self_s._vsh_cur_cnt[0] = 0
                 self_s._vsh_overflow[0] = 0
-                self_s._vsh_max_disp_sq[0] = 0.0
+                self_s._vsh_needs_rebuild[0] = 0
 
                 for i_p in range(n_p):
                     if self_s.particles_ng_reordered[i_p, 0].active:
@@ -610,7 +609,8 @@ class WineWorld:
                         self_s.particles_reordered[i_p, 0].pos = corrected_pos
                         if track_disp != 0:
                             disp_sq = (corrected_pos - self_s._vsh_ref_pos[i_p]).norm_sqr()
-                            qd.atomic_max(self_s._vsh_max_disp_sq[0], disp_sq)
+                            if disp_sq >= rebuild_disp_sq:
+                                self_s._vsh_needs_rebuild[0] = 1
 
             sph._openarm_reorder_and_build_nbr = types.MethodType(_vsh_reorder_and_build_nbr, sph)
             sph._openarm_build_nbr_inplace = types.MethodType(_vsh_build_nbr_inplace, sph)
@@ -927,7 +927,6 @@ class WineWorld:
                         cpl = self_sim._coupler
                         total_sub = self_sim._substeps
                         last_sub = total_sub - 1
-                        rebuild_thresh = sph_s._openarm_rebuild_disp_sq
                         fast_stats["substeps"] += total_sub
                         for sub_idx in range(total_sub):
                             k = sub_idx % eff_rigid_every
@@ -939,7 +938,7 @@ class WineWorld:
                                     sph_s._openarm_reorder_and_build_nbr()
                                     if int(sph_s._vsh_overflow[0]) != 0:
                                         fast_stats["overflow_builds"] += 1
-                                elif float(sph_s._vsh_max_disp_sq[0]) >= rebuild_thresh:
+                                elif int(sph_s._vsh_needs_rebuild[0]) != 0:
                                     sph_s._openarm_build_nbr_inplace()
                                     fast_stats["verlet_rebuilds"] += 1
                                     if int(sph_s._vsh_overflow[0]) != 0:

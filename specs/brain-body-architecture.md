@@ -2,7 +2,7 @@
 
 ## 1. Problem Statement & Baseline Evidence
 
-The legacy execution pipeline in [`robot_skills.py`](file:///home/yuu/Documents/Sim-Agent/backend/app/skills/robot_skills.py) couples semantic planning with hardcoded motor procedures across 17 `PlanStep` skills. A detailed kinematic & Genesis physics audit on **seed 22** (`cubes` scene) and the `wine` scene revealed five systemic inefficiencies:
+The legacy execution pipeline in [`robot_skills.py`](../backend/app/skills/robot_skills.py) couples semantic planning with hardcoded motor procedures across 17 `PlanStep` skills. A detailed kinematic & Genesis physics audit on **seed 22** (`cubes` scene) and the `wine` scene revealed five systemic inefficiencies:
 
 | Task / Phase | Legacy Behavior | Measured Baseline Cost (Seed 22) | Root Cause |
 | :--- | :--- | :--- | :--- |
@@ -94,7 +94,7 @@ Biological motor control separates **what goal & physical constraints must hold*
 3. **`transport_constrained`**:
    - **Placement (`PlaceConstraint`)**: Carries directly to destination inside `placement_region` using `free_z_rot=True` (zero `_align_for_placement` wrist-twist!) in **one continuous smooth spline**.
    - **Transfer (`TransferConstraint`)**: Drives `giver -> meeting` and `receiver -> standoff` **in parallel** when kinematically collision-free (falling back to sequential if tight), executes one continuous Cartesian insertion spline, adaptive pinch check, donor release + withdraw, and receiver hold verify.
-   - **Pouring (`PourConstraint`)**: Implemented via [`fluid.py`](file:///home/yuu/Documents/Sim-Agent/backend/app/body/fluid.py) (`VesselProfile` + `FluidPourModel`), replacing hardcoded `angle_pose` tables with first-principles fluid physics:
+   - **Pouring (`PourConstraint`)**: Implemented via [`fluid.py`](../backend/app/body/fluid.py) (`VesselProfile` + `FluidPourModel`), replacing hardcoded `angle_pose` tables with first-principles fluid physics:
      - **Free-Surface Hydrostatics & Spillover Onset**: Integrates planar liquid volume inside the vessel's inner cavity profile (or generic AABB bounds) to compute the equilibrium spillover-onset angle $\theta_{\text{onset}}(V)$ dynamically as `bottle_ml` drains (`95.7°` at `42.26 mL` → `99.3°` at `22.60 mL`).
      - **Torricelli Exit Velocity & Parabolic Ballistic Aiming**: Computes hydrostatic head above the neck crest $h_{\text{head}}(\theta, V)$, exit velocity $v_{\text{exit}}$, and free-fall jet carry $\Delta \vec{r}_{\text{jet}}$, aiming the mouth smoothly upstream of the receiving vessel center while guaranteeing `vessel_clearance >= 2.5 mm`.
      - **Slosh-Bounded Dynamics & Adaptive Closing Reserve**: Limits angular velocity/acceleration via the first lateral slosh mode ($\omega_1 = \sqrt{1.841 g / R}$), regulates tilt from measured `d(bottle_ml)/dt` (easing back on surge, re-tilting as volume drains), and predicts drain-during-closure volume (`adaptive_closing_reserve_ml`) before tilting upright and returning cleanly.
@@ -104,19 +104,19 @@ Biological motor control separates **what goal & physical constraints must hold*
 
 ## 5. Verification & Measured Live Genesis Results
 
-1. **Unit & Lint Checks**: [`test_body_prototype.py`](file:///home/yuu/Documents/Sim-Agent/backend/tests/test_body_prototype.py) + full repository `pytest` suite.
+1. **Unit & Lint Checks**: [`test_body_prototype.py`](../backend/tests/test_body_prototype.py) + full repository `pytest` suite.
 2. **Seed 22 Cubes (`OPENARM_BODY_PROTOTYPE=1` vs Baseline)**:
    - Task 1 (Red→Blue): `success=True`, `34.707 → 14.213 rad (-59.0%)`, EE `2.1204 → 0.9037 m (-57.4%)`, `4.49 s`.
    - Task 2 (Blue→Green): `success=True`, `41.917 → 13.964 rad (-66.7%)`, EE `2.4460 → 0.8648 m (-64.6%)`, `3.34 s`.
    - Total wall time: `31.13 s → 7.83 s` (~4.0× faster), physical 4-point finger-mesh pinch verified (`~17.7–19.5 N`, `0` pose-write cheats, `0` weld constraints).
 3. **Wine SDF Coupling Discovery & Unknown-Task Wine Pour (`"wineをgrassにこぼさずにきれいに注ぐ"`)**:
    - At `1.0 mm / max_res=160`, Genesis builds `cell_z = 1.585 mm` vs the bottle's `1.39 mm` sloping shoulder wall, collapsing the shoulder SDF barrier to `-0.277 mm` (`< coup_softness = 0.30 mm`) and causing SPH tunneling at `z_local = 82..94 mm` starting at `100°` before flow reaches the mouth (`32` wall-leaked particles at `104°`).
-   - At `0.7 mm / max_res=240` (`cell_z = 1.055 mm`, shoulder `min_sdf = -0.36..-0.50 mm`), [`FluidPourModel`](file:///home/yuu/Documents/Sim-Agent/backend/app/body/fluid.py) + OpenArm (`physical-friction-pinch`) achieved:
+   - At `0.7 mm / max_res=240` (`cell_z = 1.055 mm`, shoulder `min_sdf = -0.36..-0.50 mm`), [`FluidPourModel`](../backend/app/body/fluid.py) + OpenArm (`physical-friction-pinch`) achieved:
      - **`poured_ml = 19.6539 mL`** (requested `20.0 mL`), **`spilled_ml = 0.0 mL`**, **`in_flight_ml = 0.0 mL`**
      - **`minimum_vessel_clearance_mm = 2.90 mm`**, **`bottle_released = True`**, **`bottle_returned = True`**, **`contract_status = "SATISFIED"`**.
 4. **Wine SPH / Rigid Coupling Acceleration (Measured 2026-11-21, CPU backend, `MemoryMax=4G`, 1,232 particles)**:
    - Coarser SPH timesteps (`substeps=9 / 333 us / mu=0.0006` and `substeps=16 / 187.5 us / mu=0.0015`) leaked particles through the upright bottle bottom wall (`z_local = -79.63 mm`) during lift, even with stock Genesis (`OPENARM_WINE_FAST_COUPLING=0`).
-   - Keeping `substeps=20` (`sph_dt = 150 us`, `mu=0.002`, `xsph=0.0`) with [`WineWorld.optimize_coupling`](file:///home/yuu/Documents/Sim-Agent/backend/app/simulation/genesis_backend/wine.py) (`16^3` bitwise SpatialHasher + Verlet neighbor list, fused WCSPH kernels, bounding-sphere + coarse `4^3` SDF pruning) and `rigid_every=2` (`rigid_dt = 0.30 ms`) achieved:
+   - Keeping `substeps=20` (`sph_dt = 150 us`, `mu=0.002`, `xsph=0.0`) with [`WineWorld.optimize_coupling`](../backend/app/simulation/genesis_backend/wine.py) (`16^3` bitwise SpatialHasher + Verlet neighbor list, fused WCSPH kernels, bounding-sphere + coarse `4^3` SDF pruning) and `rigid_every=2` (`rigid_dt = 0.30 ms`) achieved:
      - **100-step steady-state benchmark**: `46.10 ms sim / wall s` (`65.08 ms/step`, stock Genesis) → **`234.18 ms sim / wall s`** (`12.81 ms/step`, **5.08× faster**), `overflow_builds = 0`, `nan = 0`.
      - **Full 37 mL E2E pour (`"wineをgrassにこぼさずにきれいに注ぐ"`)**: `SUCCEEDED`, `poured_ml = 37.4556 mL`, `spilled_ml = 0.0 mL`, `in_flight_ml = 0.0 mL`, `minimum_vessel_clearance_mm = 2.85 mm`, `bottle_released = True`, `bottle_returned = True`, `105.79 s` wall (`239.4 ms sim / wall s`, `overflow_builds = 0`).
      - **20 mL E2E pour (`"wineをgrassに20mlこぼさずに注ぐ"`)**: `SUCCEEDED`, `poured_ml = 19.3109 mL`, `spilled_ml = 0.0343 mL` (1 particle), `in_flight_ml = 0.0 mL`, `minimum_vessel_clearance_mm = 2.85 mm`, `bottle_released = True`, `bottle_returned = True`, `86.74 s` wall (`overflow_builds = 0`).

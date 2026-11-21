@@ -929,11 +929,23 @@ def test_body_executor_handover_from_unheld_and_release():
     assert not env.pinch_established("red_cube", "right")
 
 
-def test_amd_compat_globals_are_independent():
+def test_amd_compat_globals_are_independent_and_macos_safe(monkeypatch):
+    from pathlib import Path
     from backend.app.simulation import amd_compat
 
     assert hasattr(amd_compat, "_applied") and hasattr(amd_compat, "_egl_installed")
     assert amd_compat._applied is not amd_compat._egl_installed or amd_compat._applied is None
+
+    monkeypatch.setattr(amd_compat.sys, "platform", "darwin")
+    assert amd_compat.preload_system_libdrm()["preloaded"] is False
+    assert amd_compat.install_ctypes_egl_platform()["installed"] is False
+
+    # Ensure wine fast coupling avoids float atomic_max (unsupported on Apple Metal) and host-specific paths
+    wine_src = (Path(__file__).resolve().parents[1] / "app" / "simulation" / "genesis_backend" / "wine.py").read_text()
+    assert "qd.atomic_max" not in wine_src
+    assert "/home/" not in wine_src and "/Users/" not in wine_src
+    spec_src = (Path(__file__).resolve().parents[2] / "specs" / "brain-body-architecture.md").read_text()
+    assert "/home/" not in spec_src and "/Users/" not in spec_src
 
 
 

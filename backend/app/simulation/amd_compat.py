@@ -93,29 +93,52 @@ def apply() -> dict:
 #: means patching pyrender's EGL platform as a whole (not one call), or an upstream fix.
 
 
-#: Loaded into the global scope before Genesis is imported on a ROCm build. Measured 2026-11-10: torch ships its
-#: own `libdrm_amdgpu.so`, which shadows the system one and makes Mesa's AMD driver fail with
-#: "libgallium: undefined symbol: amdgpu_va_manager_query_sw_info". The visible symptom is that `eglGetDisplay`
-#: returns NULL, so Genesis' rasterizer cannot start and the whole scene build dies - with the GPU, the physics
-#: and this project all fine.
-SYSTEM_LIBDRM_AMDGPU = '/usr/lib/libdrm_amdgpu.so.1'
+#: Dynamic discovery candidates for the system `libdrm_amdgpu` on Linux distributions.
+#: Measured 2026-11-10: ROCm torch ships its own `libdrm_amdgpu.so`, which shadows the system one and makes
+#: Mesa's AMD driver fail with "libgallium: undefined symbol: amdgpu_va_manager_query_sw_info".
+_LIBDRM_AMDGPU_CANDIDATES = (
+    'libdrm_amdgpu.so.1',
+    '/usr/lib/libdrm_amdgpu.so.1',
+    '/usr/lib64/libdrm_amdgpu.so.1',
+    '/usr/lib/x86_64-linux-gnu/libdrm_amdgpu.so.1',
+    '/usr/lib/aarch64-linux-gnu/libdrm_amdgpu.so.1',
+)
+
+
+def _find_system_libdrm_amdgpu() -> str | None:
+    import ctypes.util
+    import os
+
+    override = os.environ.get('OPENARM_SYSTEM_LIBDRM_AMDGPU', '').strip()
+    if override:
+        return override if os.path.exists(override) else None
+    found = ctypes.util.find_library('drm_amdgpu')
+    if found:
+        return found
+    for path in _LIBDRM_AMDGPU_CANDIDATES[1:]:
+        if os.path.exists(path):
+            return path
+    return None
 
 
 def preload_system_libdrm() -> dict:
-    """Put the system `libdrm_amdgpu` in the global symbol scope so Mesa resolves against it.
+    """Put the system `libdrm_amdgpu` in the global symbol scope on Linux so Mesa resolves against it.
 
-    Must run before importing `torch`, otherwise ROCm torch loads its bundled libdrm_amdgpu first.
+    No-op on non-Linux platforms (e.g., macOS / Windows). Must run before importing `torch`,
+    otherwise ROCm torch loads its bundled libdrm_amdgpu first.
     """
+    if sys.platform != 'linux':
+        return {'preloaded': False, 'reason': f'not linux ({sys.platform})'}
     import ctypes
-    import os
 
-    if not os.path.exists(SYSTEM_LIBDRM_AMDGPU):
-        return {'preloaded': False, 'reason': f'{SYSTEM_LIBDRM_AMDGPU} not present'}
+    library = _find_system_libdrm_amdgpu()
+    if not library:
+        return {'preloaded': False, 'reason': 'system libdrm_amdgpu not found'}
     try:
-        ctypes.CDLL(SYSTEM_LIBDRM_AMDGPU, mode=ctypes.RTLD_GLOBAL)
+        ctypes.CDLL(library, mode=ctypes.RTLD_GLOBAL)
     except OSError as error:
         return {'preloaded': False, 'reason': f'{type(error).__name__}: {error}'}
-    return {'preloaded': True, 'library': SYSTEM_LIBDRM_AMDGPU}
+    return {'preloaded': True, 'library': library}
 
 
 #: What stops the ROCm path today, measured 2026-11-10 (do not re-derive it by hand):
@@ -144,16 +167,20 @@ def install_ctypes_egl_platform() -> dict:
     GL calls to PyOpenGL, which only needs a current context.
     """
     global _egl_installed
+    if sys.platform != 'linux':
+        return {'installed': False, 'reason': f'not linux ({sys.platform})'}
     if _egl_installed is not None:
         return _egl_installed
     try:
         import ctypes
+        import ctypes.util
 
         from genesis.ext.pyrender.platforms import egl as pyrender_egl
+        egl_lib = ctypes.util.find_library('EGL') or 'libEGL.so.1'
+        lib = ctypes.CDLL(egl_lib)
     except Exception as error:
         return {'installed': False, 'reason': f'{type(error).__name__}: {error}'}
 
-    lib = ctypes.CDLL('libEGL.so.1')
     lib.eglGetDisplay.restype = ctypes.c_void_p
     lib.eglGetDisplay.argtypes = [ctypes.c_void_p]
     lib.eglGetPlatformDisplay.restype = ctypes.c_void_p
