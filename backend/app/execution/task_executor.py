@@ -175,6 +175,12 @@ class TaskExecutor:
                                 chk["arm"] = rec["arm"]
                 rec["step_index"] = index
                 rec["world_state"] = build_world_state(self.env)
+                if rec.get("object") or goal.obj:
+                    self.discourse["last_object"] = rec.get("object") or goal.obj
+                if rec.get("receiver") or rec.get("arm") or goal.arm:
+                    self.discourse["last_arm"] = rec.get("receiver") or rec.get("arm") or goal.arm
+                if rec.get("target") or goal.target:
+                    self.discourse["last_target"] = rec.get("target") or goal.target
             except SkillError as exc:
                 rec = {
                     "skill": step_meta.get("skill", "move_to_target"),

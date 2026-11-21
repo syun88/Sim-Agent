@@ -73,7 +73,7 @@ class PourConstraint:
 class BodyGoal:
     """A high-level Brain goal handed to the Body executor."""
 
-    kind: Literal["place", "hold", "pour", "move_relative", "safe_retreat", "handover"]
+    kind: Literal["place", "hold", "release", "pour", "move_relative", "safe_retreat", "handover"]
     obj: str | None = None
     target: str | None = None
     arm: str | None = None

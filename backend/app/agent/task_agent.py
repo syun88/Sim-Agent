@@ -312,6 +312,22 @@ class TaskAgent:
             prog_b, body_goals_precompiled, body_assump = compiled_body
             plan = Brain.build_agent_plan(instruction, prog_b, initial, body_goals_precompiled, assumptions=body_assump)
         except PlannerProviderError as error:
+            query_reply = Brain.answer_state_query(instruction, initial) if body_mode else None
+            if query_reply is not None:
+                announce({'kind': 'state_query', 'explanation': query_reply['answer'], 'observed': query_reply['observed']})
+                return finish({
+                    'success': True,
+                    'status': 'SUCCEEDED',
+                    'detail': query_reply['answer'],
+                    'answer': query_reply['answer'],
+                    'skills': [],
+                    'verification': {
+                        'success': True,
+                        'goal_type': 'state_query',
+                        'method': 'genesis_observation',
+                        'checks': [],
+                    },
+                })
             compiled_body = Brain.compile_instruction(instruction, initial) if body_mode else None
             if compiled_body is None:
                 holds = {s:initial.get('robot',{}).get(s+'_arm',{}).get('held_object') for s in ('left','right')}

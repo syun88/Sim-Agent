@@ -1382,17 +1382,53 @@ class BodyExecutor:
                 res = self._execute_pour_goal(goal)
                 skill_name = "pour_liquid"
             elif goal.kind == "handover":
-                arm = goal.arm or self._owner_of(goal.obj)
-                rec = goal.receiver or ("right" if arm == "left" else "left")
-                res = self.transport_constrained(arm, goal.obj, TransferConstraint(receiver=rec, freedom=goal.freedom), goal.safety)
+                holder = self._owner_of(goal.obj)
+                rec = goal.receiver
+                if holder is not None:
+                    arm = holder
+                    rec = rec or ("right" if arm == "left" else "left")
+                else:
+                    arm = goal.arm or self._choose_arm_for_object(goal.obj)
+                    if rec is None:
+                        rec = "right" if arm == "left" else "left"
+                    elif rec == arm:
+                        arm = "right" if rec == "left" else "left"
+                if holder == rec:
+                    res = {"arm": rec, "receiver": rec, "object": goal.obj, "already_held": True}
+                else:
+                    if holder is None:
+                        self.engage_contact(arm, goal.obj, goal.freedom, goal.safety)
+                    res = self.transport_constrained(
+                        arm, goal.obj, TransferConstraint(receiver=rec, freedom=goal.freedom), goal.safety
+                    )
                 skill_name = "handover_object"
             elif goal.kind == "hold":
-                arm = goal.arm or self._choose_arm_for_object(goal.obj)
-                if self.held_object(arm) != goal.obj:
-                    res = self.engage_contact(arm, goal.obj, goal.freedom, goal.safety)
-                else:
+                holder = self._owner_of(goal.obj)
+                arm = goal.arm or holder or self._choose_arm_for_object(goal.obj)
+                if holder == arm:
                     res = {"arm": arm, "object": goal.obj, "already_held": True}
+                elif holder is not None and holder != arm:
+                    res = self.transport_constrained(
+                        holder, goal.obj, TransferConstraint(receiver=arm, freedom=goal.freedom), goal.safety
+                    )
+                else:
+                    res = self.engage_contact(arm, goal.obj, goal.freedom, goal.safety)
                 skill_name = "grasp_object"
+            elif goal.kind == "release":
+                obj = goal.obj
+                arm = goal.arm or (self._owner_of(obj) if obj else None)
+                if arm is None:
+                    for side in ("left", "right"):
+                        held = self.held_object(side)
+                        if held is not None:
+                            arm = side
+                            obj = obj or held
+                            break
+                arm = arm or "left"
+                obj = obj or self.held_object(arm)
+                res = self.release_contact(arm, obj, safety=goal.safety)
+                res = {"arm": arm, "object": obj, **res}
+                skill_name = "release_object"
             elif goal.kind == "safe_retreat":
                 target_arms = (goal.arm,) if goal.arm in {"left", "right"} else None
                 res = self.safe_retreat_empty_arms(arms=target_arms, target_clearance_m=0.015, prefer_home=True)

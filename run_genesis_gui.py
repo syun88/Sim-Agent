@@ -63,6 +63,7 @@ def main() -> None:
     # Fully grounded requests need no model round trip; unfamiliar language still
     # uses the configured model. An explicit shell/.env value takes precedence.
     os.environ.setdefault('OPENARM_FAST_LANGUAGE', '1')
+    os.environ.setdefault('OPENARM_BODY_PROTOTYPE', '1')
     planner = AgentPlanner()
     viewer_id = str(uuid.uuid4())
     client = httpx.Client(base_url=args.backend_url, timeout=2.0)

@@ -91,7 +91,7 @@ def direction_in(text: str) -> str | None:
 
 def motion_distance_cm(text: str) -> float | None:
     """Read explicit SI units; a leading m in 'millimeters' is never meters."""
-    match = re.search(r'(\d+(?:\.\d+)?)\s*(mm\b|millimet(?:er|re)s?\b|ミリ(?:メートル)?|cm\b|centimet(?:er|re)s?\b|センチ(?:メートル)?|m\b|met(?:er|re)s?\b|メートル)', text, re.I)
+    match = re.search(r'(\d+(?:\.\d+)?)\s*(mm(?![a-z])|millimet(?:er|re)s?(?![a-z])|ミリ(?:メートル)?|cm(?![a-z])|centimet(?:er|re)s?(?![a-z])|センチ(?:メートル)?|m(?![a-z])|met(?:er|re)s?(?![a-z])|メートル)', text, re.I)
     if not match:
         return None
     value, unit = float(match.group(1)), match.group(2).lower()
