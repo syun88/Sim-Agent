@@ -26,6 +26,7 @@ REWRITES = (
 )
 
 _applied: dict | None = None
+_egl_installed: dict | None = None
 
 
 def apply() -> dict:
@@ -101,14 +102,13 @@ SYSTEM_LIBDRM_AMDGPU = '/usr/lib/libdrm_amdgpu.so.1'
 
 
 def preload_system_libdrm() -> dict:
-    """Put the system `libdrm_amdgpu` in the global symbol scope so Mesa resolves against it."""
-    global _applied
+    """Put the system `libdrm_amdgpu` in the global symbol scope so Mesa resolves against it.
+
+    Must run before importing `torch`, otherwise ROCm torch loads its bundled libdrm_amdgpu first.
+    """
     import ctypes
     import os
-    import torch
 
-    if not getattr(torch.version, 'hip', None):
-        return {'preloaded': False, 'reason': 'torch is not a ROCm build'}
     if not os.path.exists(SYSTEM_LIBDRM_AMDGPU):
         return {'preloaded': False, 'reason': f'{SYSTEM_LIBDRM_AMDGPU} not present'}
     try:
@@ -143,7 +143,9 @@ def install_ctypes_egl_platform() -> dict:
     cannot start at all. This installs a platform with the five methods `OffscreenRenderer` needs and leaves the
     GL calls to PyOpenGL, which only needs a current context.
     """
-    global _applied
+    global _egl_installed
+    if _egl_installed is not None:
+        return _egl_installed
     try:
         import ctypes
 
@@ -154,6 +156,8 @@ def install_ctypes_egl_platform() -> dict:
     lib = ctypes.CDLL('libEGL.so.1')
     lib.eglGetDisplay.restype = ctypes.c_void_p
     lib.eglGetDisplay.argtypes = [ctypes.c_void_p]
+    lib.eglGetPlatformDisplay.restype = ctypes.c_void_p
+    lib.eglGetPlatformDisplay.argtypes = [ctypes.c_uint, ctypes.c_void_p, ctypes.c_void_p]
     lib.eglInitialize.restype = ctypes.c_uint
     lib.eglInitialize.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int)]
     lib.eglChooseConfig.restype = ctypes.c_uint
@@ -172,7 +176,7 @@ def install_ctypes_egl_platform() -> dict:
 
     EGL_OPENGL_API = 0x30A2
     EGL_SURFACE_TYPE, EGL_PBUFFER_BIT = 0x3033, 0x0001
-    EGL_RED_SIZE, EGL_GREEN_SIZE, EGL_BLUE_SIZE, EGL_DEPTH_SIZE = 0x3024, 0x3023, 0x3025, 0x3025
+    EGL_RED_SIZE, EGL_GREEN_SIZE, EGL_BLUE_SIZE, EGL_DEPTH_SIZE = 0x3024, 0x3023, 0x3022, 0x3025
     EGL_COLOR_BUFFER_TYPE, EGL_RGB_BUFFER = 0x303E, 0x308E
     EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT, EGL_CONFORMANT = 0x3040, 0x0008, 0x3042
     EGL_NONE = 0x3038
@@ -198,23 +202,36 @@ def install_ctypes_egl_platform() -> dict:
             # DISPLAY for the same reason; this keeps it removed only for the call.
             import os
 
+            EGL_PLATFORM_SURFACELESS_MESA = 0x31DD
             saved = {key: os.environ.pop(key) for key in ('DISPLAY', 'WAYLAND_DISPLAY') if key in os.environ}
             try:
-                display = lib.eglGetDisplay(None)
+                display = lib.eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA, None, None)
+                major, minor = ctypes.c_int(), ctypes.c_int()
+                if not display or not lib.eglInitialize(display, ctypes.byref(major), ctypes.byref(minor)):
+                    display = lib.eglGetDisplay(None)
+                    if not display:
+                        raise EGLError('eglGetDisplay returned no display')
+                    if not lib.eglInitialize(display, ctypes.byref(major), ctypes.byref(minor)):
+                        raise EGLError('eglInitialize failed')
             finally:
                 os.environ.update(saved)
-            if not display:
-                raise EGLError('eglGetDisplay returned no display')
-            major, minor = ctypes.c_int(), ctypes.c_int()
-            if not lib.eglInitialize(display, ctypes.byref(major), ctypes.byref(minor)):
-                raise EGLError('eglInitialize failed')
-            attributes = [EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8,
-                          EGL_BLUE_SIZE, 8, EGL_DEPTH_SIZE, 24, EGL_COLOR_BUFFER_TYPE, EGL_RGB_BUFFER,
-                          EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT, EGL_CONFORMANT, EGL_OPENGL_BIT, EGL_NONE]
             config = ctypes.c_void_p()
             count = ctypes.c_int()
-            if not lib.eglChooseConfig(display, egl_int_array(attributes), ctypes.byref(config), 1,
-                                       ctypes.byref(count)) or count.value < 1:
+            candidates = (
+                [EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8,
+                 EGL_BLUE_SIZE, 8, EGL_DEPTH_SIZE, 24, EGL_COLOR_BUFFER_TYPE, EGL_RGB_BUFFER,
+                 EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT, EGL_CONFORMANT, EGL_OPENGL_BIT, EGL_NONE],
+                [EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8,
+                 EGL_BLUE_SIZE, 8, EGL_DEPTH_SIZE, 24, EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT, EGL_NONE],
+                [EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT, EGL_NONE],
+            )
+            found = False
+            for attributes in candidates:
+                if lib.eglChooseConfig(display, egl_int_array(attributes), ctypes.byref(config), 1,
+                                       ctypes.byref(count)) and count.value >= 1:
+                    found = True
+                    break
+            if not found:
                 raise EGLError('eglChooseConfig found no configuration')
             if not lib.eglBindAPI(EGL_OPENGL_API):
                 raise EGLError('eglBindAPI(EGL_OPENGL_API) failed')
@@ -238,7 +255,8 @@ def install_ctypes_egl_platform() -> dict:
                 lib.eglMakeCurrent(self._display, None, None, None)
 
         def save_current_context(self):
-            return self._display, self._context
+            display, context = self._display, self._context
+            return lambda: lib.eglMakeCurrent(display, None, None, context) if display is not None else None
 
         def delete_context(self):
             if self._display is None:
@@ -251,5 +269,5 @@ def install_ctypes_egl_platform() -> dict:
             self._display = None
 
     pyrender_egl.EGLPlatform = CtypesEGLPlatform
-    _applied = {'installed': True, 'library': 'libEGL.so.1', 'api': 'EGL_OPENGL_API'}
-    return _applied
+    _egl_installed = {'installed': True, 'library': 'libEGL.so.1', 'api': 'EGL_OPENGL_API'}
+    return _egl_installed

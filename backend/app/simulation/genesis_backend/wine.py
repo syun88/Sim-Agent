@@ -252,13 +252,15 @@ class WineWorld:
         if getattr(sph, "_openarm_fast_installed", False):
             return
 
+        import contextlib
         import types
         import genesis as gs
         import quadrants as qd
         import genesis.utils.array_class as array_class
         import genesis.utils.geom as gu
         import genesis.utils.sdf as sdf_mod
-        from genesis.engine.simulator import RATE_CHECK_ERRNO
+        import genesis.engine.simulator as sim_mod
+        RATE_CHECK_ERRNO = int(getattr(sim_mod, "RATE_CHECK_ERRNO", 0) or 0)
 
         substeps = int(getattr(sim, "_substeps", self.substeps))
         eff_rigid_every = self.rigid_every if (self.rigid_every > 1 and substeps % self.rigid_every == 0) else 1
@@ -860,7 +862,11 @@ class WineWorld:
                         v = links_state.cd_vel[i_l, 0]
                         w = links_state.cd_ang[i_l, 0]
                         c = links_state.root_COM[i_l, 0]
-                        dq = gu.qd_rotvec_to_quat(w * sph_dt_extrap, eps)
+                        rv = w * sph_dt_extrap
+                        theta = rv.norm(eps)
+                        half = 0.5 * theta
+                        s = qd.sin(half) / theta if theta > 1e-6 else gs.qd_float(0.5)
+                        dq = gs.qd_vec4([qd.cos(half), rv[0] * s, rv[1] * s, rv[2] * s])
                         geoms_state.pos[i_g, 0] = c + v * sph_dt_extrap + gu.qd_transform_by_quat(
                             geoms_state.pos[i_g, 0] - c, dq
                         )
@@ -892,14 +898,21 @@ class WineWorld:
             self._fast_stats = fast_stats
 
             def _fast_sim_step(self_sim, in_backward=False):
-                if self_sim.rigid_solver.is_active and self_sim._cur_substep_global % RATE_CHECK_ERRNO == 0:
+                if (
+                    RATE_CHECK_ERRNO > 0
+                    and self_sim.rigid_solver.is_active
+                    and self_sim._cur_substep_global % RATE_CHECK_ERRNO == 0
+                    and hasattr(self_sim.rigid_solver, "check_errno")
+                ):
                     self_sim.rigid_solver.check_errno()
 
                 if not in_backward:
                     self_sim._steps += 1
                 fast_stats["steps"] += 1
 
-                with self_sim._fps_tracker.phase("physics"):
+                fps = getattr(self_sim, "_fps_tracker", None)
+                phys_ctx = fps.phase("physics") if fps is not None else contextlib.nullcontext()
+                with phys_ctx:
                     if self_sim._rigid_only and not self_sim._requires_grad:
                         n_rigid = self_sim._substeps // eff_rigid_every
                         for _ in range(n_rigid):
@@ -907,7 +920,8 @@ class WineWorld:
                             fast_stats["rigid_substeps"] += 1
                             self_sim._cur_substep_global += eff_rigid_every
                     else:
-                        self_sim.process_input(in_backward=in_backward)
+                        if hasattr(self_sim, "process_input"):
+                            self_sim.process_input(in_backward=in_backward)
                         sph_s = self_sim.sph_solver
                         rigid_s = self_sim.rigid_solver
                         cpl = self_sim._coupler
@@ -959,7 +973,8 @@ class WineWorld:
                     if self_sim.rigid_solver.is_active:
                         self_sim.rigid_solver.clear_external_force()
 
-                with self_sim._fps_tracker.phase("sensors"):
+                sens_ctx = fps.phase("sensors") if fps is not None else contextlib.nullcontext()
+                with sens_ctx:
                     self_sim._sensor_manager.step()
 
             sim.step = types.MethodType(_fast_sim_step, sim)

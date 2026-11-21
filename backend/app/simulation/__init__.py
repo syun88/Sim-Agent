@@ -38,8 +38,9 @@ def create_backend(
     """Create the simulation backend."""
     profile = scene_profile or os.getenv("OPENARM_SCENE", "cubes")
     gpu = prefer_gpu_from_environment()
-    if gpu:
-        # Before anything imports Genesis: a ROCm torch shadows the system libdrm_amdgpu and takes Mesa's EGL
+    may_use_gpu = gpu or (robot_id == "openarm_v2" and profile == "wine" and GPU_ENVIRONMENT_VARIABLE not in os.environ)
+    if may_use_gpu:
+        # Before anything imports torch/Genesis: a ROCm torch shadows the system libdrm_amdgpu and takes Mesa's EGL
         # down with it (measured 2026-11-10). Doing this here means no launcher wrapper is needed.
         from backend.app.simulation import amd_compat
         preloaded = amd_compat.preload_system_libdrm()
