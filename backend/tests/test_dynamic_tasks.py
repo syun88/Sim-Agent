@@ -214,17 +214,39 @@ def test_liquid_surface_is_connected_and_follows_observed_particles_without_modi
 
 
 def test_surface_worker_exits_cleanly_when_the_viewer_disconnected(monkeypatch):
+    import threading
     from backend.app.simulation.genesis_backend import fluid_surface
-    class ClosedConsumer:
-        closed = False
-        def send(self, _):
-            raise BrokenPipeError("viewer closed")
-        def close(self):
-            self.closed = True
-    consumer = ClosedConsumer()
-    monkeypatch.setattr(fluid_surface, "reconstruct_surface", lambda *_: ([], [], []))
-    fluid_surface._reconstruct_job(consumer, 1, np.empty((0, 3)), .00125)
-    assert consumer.closed
+
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_recon(points, radius):
+        started.set()
+        release.wait(timeout=1.0)
+        return np.empty((0, 3)), np.empty((0, 3), dtype=np.int32), np.empty((0, 3))
+
+    monkeypatch.setattr(fluid_surface, "reconstruct_surface", slow_recon)
+    ctx = SimpleNamespace(
+        rendered_envs_idx=[0],
+        update_sph=lambda: None,
+        add_node=lambda obj: obj,
+        remove_node=lambda node: None,
+        create_node_seg=lambda idx, node: None,
+        remove_node_seg=lambda node: None,
+    )
+    scene = SimpleNamespace(
+        visualizer=SimpleNamespace(context=ctx),
+        sph_solver=SimpleNamespace(entities=[object()], particle_radius=0.00125),
+    )
+    liquid = SimpleNamespace(particle_start=0, particle_end=0, idx=1, surface=object())
+    renderer = fluid_surface.LiquidSurfaceRenderer(scene, liquid, asynchronous=True)
+    renderer._start(np.zeros((2, 3), dtype=np.float32))
+    assert started.wait(timeout=1.0)
+    release.set()
+    renderer.close()
+    assert renderer.closed is True
+    assert not renderer._worker.is_alive()
+    assert renderer._ready_result is None
 
 
 def test_liquid_surface_renderer_reuses_node_and_cleans_up(monkeypatch):

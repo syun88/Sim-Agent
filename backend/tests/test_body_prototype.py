@@ -940,5 +940,54 @@ def test_amd_compat_globals_are_independent_and_macos_safe(monkeypatch):
     assert "/home/" not in spec_src and "/Users/" not in spec_src
 
 
+def test_body_mode_preserves_destination_hand_preflight_refusal(monkeypatch):
+    from backend.app.agent.task_agent import TaskAgent
+    from backend.app.planning.agent_planner import AgentPlanner
+    from backend.app.planning.task_program import GroundingError
+
+    env = _KinematicMockEnv()
+    ctrl = _StubController(env)
+
+    class _MockExecutor:
+        def __init__(self):
+            self.env = env
+            self.controller = ctrl
+
+        def world_state(self):
+            return {
+                "sim_time": 0.0,
+                "objects": [
+                    {"id": "red_cube", "position": [0.44, 0.20, 1.022], "held_by": [], "touching": []},
+                    {"id": "blue_cube", "position": [0.46, -0.18, 1.022], "held_by": [], "touching": []},
+                ],
+                "targets": [
+                    {"id": "blue_zone", "position": [0.55, 0.25, 1.000]},
+                    {"id": "green_zone", "position": [0.55, -0.25, 1.000]},
+                ],
+                "robot": {
+                    "available_arms": ["left", "right"],
+                    "left_arm": {"held_object": None},
+                    "right_arm": {"held_object": None},
+                },
+                "support_relations": [],
+                "capabilities": {"skills": ["approach_object", "grasp_object", "move_to_target", "release_object"]},
+            }
+
+    monkeypatch.setenv("OPENARM_BODY_PROTOTYPE", "1")
+    monkeypatch.setenv("OPENARM_MEASURE_DESTINATION_HAND", "1")
+    monkeypatch.setattr(
+        "backend.app.agent.task_agent._run_preflight_safe",
+        lambda ex, plan: {
+            "available": True,
+            "zones": {"green_zone": {"left": {"reachable": False, "best_residual_m": 0.12}, "right": {"reachable": True}}},
+            "arms": [],
+        },
+    )
+    agent = TaskAgent(_MockExecutor(), AgentPlanner())
+    with pytest.raises(GroundingError, match="ARM_CANNOT_REACH"):
+        agent.run("左手で赤いキューブを緑のゾーンに置いて")
+
+
+
 
 

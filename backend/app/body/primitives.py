@@ -305,7 +305,13 @@ class BodyExecutor:
         if not self.env.pinch_established(obj, arm):
             raise SkillError("GRASP_FAILED", f"No two-finger contact on {obj} by {arm}")
 
-        lift_m = 0.032 if obj == "wine_bottle" else 0.048
+        # Geometry-derived lift pacing: taller vessels/containers use a gentler initial lift
+        try:
+            obj_bounds = np.asarray(self.env.object_bounds(obj), float)
+            is_tall_vessel = float(obj_bounds[1][2] - obj_bounds[0][2]) > 0.12
+        except Exception:
+            is_tall_vessel = False
+        lift_m = 0.032 if is_tall_vessel else 0.048
         ee_now, rot_now = self.env.ee_pose(arm)
         q_hold = np.asarray(self.env.arm_qpos(arm), float)
         sol_lift = solve_minimal_ik(
@@ -321,7 +327,7 @@ class BodyExecutor:
             self._move_joint_route(
                 arm,
                 [q_hold, sol_lift.q],
-                duration=0.65 if obj == "wine_bottle" else 0.45,
+                duration=0.65 if is_tall_vessel else 0.45,
                 phase="grasp_lift",
                 on_sample=lambda: self._require_hold(arm, obj),
             )
@@ -1196,9 +1202,14 @@ class BodyExecutor:
         oc_up, rc_up, _ = compute_pour_pose(0.0, fluid["bottle_ml"], closing=True, lateral_extra=0.06)
         drive_vessel(oc_up, rc_up, "close_upright", 0.28, 0.0)
 
-        # 4) Return bottle upright to starting pose cleanly outside the glass and release
+        # 4) Return bottle upright to observed pre-grasp resting pose cleanly outside the glass and release
+        ret_ref = (
+            np.asarray(constraint.return_position, dtype=float)
+            if constraint.return_position is not None
+            else (BOTTLE_START if obj == "wine_bottle" else bp0)
+        )
         if constraint.upright_return:
-            ret_target = BOTTLE_START if obj == "wine_bottle" else bp0
+            ret_target = ret_ref
             bp_cur, _ = self.env.object_pose(obj)
             side_clear = np.array([rim[0], ret_target[1], max(float(bp_cur[2]), float(ret_target[2] + 0.025))], dtype=float)
             drive_vessel(side_clear, br0, "return_side", 0.55, 0.0)
@@ -1244,7 +1255,6 @@ class BodyExecutor:
         _record_fluid("settled", 0.0)
         bp_fin, br_fin = self.env.object_pose(obj)
         upright_err = float(np.arccos(np.clip(br_fin[2, 2], -1.0, 1.0)))
-        ret_ref = BOTTLE_START if obj == "wine_bottle" else bp0
         return_err = float(np.linalg.norm(bp_fin - ret_ref))
         min_clr = min(
             (row["vessel_clearance_mm"] for row in trace if "vessel_clearance_mm" in row),
@@ -1563,7 +1573,9 @@ class BodyExecutor:
         target = goal.target or "wine_glass"
         holder = self._owner_of(obj)
         arm = goal.arm or holder or self._choose_arm_for_object(obj)
+        return_position = None
         if not holder:
+            return_position = tuple(float(v) for v in self.env.object_pose(obj)[0])
             self.engage_contact(arm, obj, PoseFreedom(free_z_rot=True, symmetric_faces=0), goal.safety)
         poured = self.transport_constrained(
             arm,
@@ -1573,6 +1585,7 @@ class BodyExecutor:
                 target_volume_ml=goal.volume_ml,
                 max_spill_ml=goal.max_spill_ml,
                 upright_return=goal.upright_return,
+                return_position=return_position,
             ),
             goal.safety,
         )

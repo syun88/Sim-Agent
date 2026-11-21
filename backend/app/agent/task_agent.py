@@ -356,8 +356,15 @@ class TaskAgent:
                     source, initial, instruction=instruction, explicit_arms=explicit_arms
                 )
             plan = Brain.build_agent_plan(instruction, source, initial, body_goals_precompiled, base_plan=plan)
-            preflight = {'available': False, 'skipped_because': 'body_prototype_enabled'}
-            unreachable = []
+            if _measured('destination_hand') or _measured('arm_preflight') or _measured('requested_hand_preflight'):
+                preflight = _run_preflight_safe(self.executor, plan)
+                plan.planning_evidence = {**(plan.planning_evidence or {}), 'preflight': preflight}
+                rows = list((preflight or {}).get('arms', []))
+                unreachable = ([row for row in rows if row.get('verdict') == 'REQUESTED_ARM_UNREACHABLE']
+                               if _measured('arm_preflight') else [])
+            else:
+                preflight = {'available': False, 'skipped_because': 'body_prototype_enabled'}
+                unreachable = []
         else:
             # Cheap geometrical questions about the plan, answered before anything moves. Stored with the plan
             # so a later predictor has contact/path information that does not depend on the outcome.

@@ -40,24 +40,6 @@ def reconstruct_surface(points: np.ndarray, radius: float):
     raise last_exc
 
 
-def _reconstruct_job(connection, sequence, points, radius):
-    try:
-        started = time.perf_counter()
-        arrays = reconstruct_surface(points, radius)
-        connection.send((sequence, arrays, time.perf_counter() - started, None))
-    except (BrokenPipeError, ConnectionResetError, EOFError):
-        # The viewer may close or explicitly reset while this disposable job
-        # finishes. A disconnected render consumer is not a physics failure.
-        pass
-    except Exception as exc:
-        try:
-            connection.send((sequence, None, 0., f"{type(exc).__name__}: {exc}"))
-        except (BrokenPipeError, ConnectionResetError, EOFError):
-            pass
-    finally:
-        connection.close()
-
-
 class LiquidSurfaceRenderer:
     """Scene-local adapter using Genesis's normal reconstructed-mesh draw path."""
 

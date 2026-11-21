@@ -38,8 +38,7 @@ def create_backend(
     """Create the simulation backend."""
     profile = scene_profile or os.getenv("OPENARM_SCENE", "cubes")
     gpu = prefer_gpu_from_environment()
-    may_use_gpu = gpu or (robot_id == "openarm_v2" and profile == "wine" and GPU_ENVIRONMENT_VARIABLE not in os.environ)
-    if may_use_gpu:
+    if gpu:
         # Before anything imports torch/Genesis: a ROCm torch shadows the system libdrm_amdgpu and takes Mesa's EGL
         # down with it (measured 2026-11-10). Doing this here means no launcher wrapper is needed.
         from backend.app.simulation import amd_compat
@@ -66,7 +65,10 @@ def create_backend(
                                       prefer_gpu=gpu, scene_profile=profile)
     if profile == "wine" and GPU_ENVIRONMENT_VARIABLE not in os.environ:
         import torch
-        gpu = torch.backends.mps.is_available() or torch.cuda.is_available()
+        # Single-env wine (B=1, 1,232 SPH particles) is faster on CPU than ROCm GPU dispatch latency;
+        # auto-select GPU only for Apple Silicon MPS or NVIDIA CUDA, and honor GENESIS_USE_GPU=1 for ROCm.
+        is_rocm = bool(getattr(torch.version, "hip", None))
+        gpu = torch.backends.mps.is_available() or (torch.cuda.is_available() and not is_rocm)
     kwargs = {"host_all_scenes": True} if host_all_scenes else {}
     return GenesisOpenArmV2Environment(
         prefer_gpu=gpu,

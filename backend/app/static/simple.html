@@ -123,7 +123,7 @@ async function poll(){
  if(polling)return;polling=true;
  try{while(currentTaskId){
   try{const t=await request(`/api/tasks/${currentTaskId}`);drawTask(t);
-   if(['SUCCEEDED','FAILED','STOPPED'].includes(t.status)){const failure=t.skills?.find(s=>!s.success);status(t.status==='SUCCEEDED'?(t.verification?.goal_type==='scene_selection'?`シーンを ${t.verification.scene} に切り替えました。`:'作業が完了し、計測値から目標達成を確認しました。'):t.status==='STOPPED'?'停止しました。現在の物体の状態を保っています。':`作業を完了できませんでした。\n${failure?.detail??t.detail??t.verification?.failure_category??'目標の状態を確認できませんでした。'}`,t.status==='SUCCEEDED'?'ok':'bad');currentTaskId=null;break;}
+   if(['SUCCEEDED','FAILED','STOPPED'].includes(t.status)){const failure=t.skills?.find(s=>!s.success);status(t.status==='SUCCEEDED'?(t.verification?.goal_type==='scene_selection'?`シーンを ${t.verification.scene} に切り替えました。`:t.verification?.goal_type==='state_query'?(t.answer??t.detail??'現在の状態を確認しました。'):'作業が完了し、計測値から目標達成を確認しました。'):t.status==='STOPPED'?'停止しました。現在の物体の状態を保っています。':`作業を完了できませんでした。\n${failure?.detail??t.detail??t.verification?.failure_category??'目標の状態を確認できませんでした。'}`,t.status==='SUCCEEDED'?'ok':'bad');currentTaskId=null;break;}
    const labels={QUEUED_FOR_GENESIS_VIEWER:'Genesisの受付を待っています',PREPARING_SCENE:'作業用のシーンを準備しています',PLANNING:'指示を解釈しています',REPLANNING:'現在の物体と手の状態から残りの手順を更新しています',VALIDATING:'作業の整合性を確認しています',EXECUTING:'作業を実行しています',VERIFYING:'物体の位置と接触を確認しています',HOMING:'配置を維持して空の腕をホームへ戻しています',STOP_REQUESTED:'停止を要求しています'};status(`${labels[t.status]??t.status}${t.step?'\n'+(arm[t.step.arm]??'')+' · '+t.step.skill:''}`);
   }catch(e){status('通信を再試行しています: '+e.message,'bad');}
   await new Promise(r=>setTimeout(r,250));

@@ -82,3 +82,45 @@ def test_live_mjpeg_stream_pushes_posted_frame():
             body = b''.join(stream.iter_bytes())
             assert b'Content-Type: image/jpeg' in body
             assert b'\xff\xd8\xff\xd9' in body
+
+
+def test_oversized_frame_is_rejected_with_413(monkeypatch):
+    from backend.app import main as api
+
+    monkeypatch.setattr(api, 'MAX_FRAME_BYTES', 16)
+    with TestClient(app) as client:
+        resp = client.post('/api/genesis/frame', content=b'x' * 17)
+        assert resp.status_code == 413
+
+
+def test_wine_auto_gpu_skips_rocm_by_default_and_honors_explicit_flag(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    requested: list[bool] = []
+
+    class RecordingEngine:
+        def __init__(self, prefer_gpu: bool = False, show_viewer: bool = False, scene_profile: str = "cubes"):
+            requested.append(prefer_gpu)
+
+    monkeypatch.setattr(simulation, "GenesisOpenArmV2Environment", RecordingEngine)
+    monkeypatch.delenv(GPU_ENVIRONMENT_VARIABLE, raising=False)
+    fake_torch = SimpleNamespace(
+        backends=SimpleNamespace(mps=SimpleNamespace(is_available=lambda: False)),
+        cuda=SimpleNamespace(is_available=lambda: True),
+        version=SimpleNamespace(hip="7.0.51831"),
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    simulation.create_backend("wine")
+    assert requested[-1] is False
+
+    # Apple Silicon MPS is still auto-selected for wine when GENESIS_USE_GPU is unset
+    fake_mps = SimpleNamespace(
+        backends=SimpleNamespace(mps=SimpleNamespace(is_available=lambda: True)),
+        cuda=SimpleNamespace(is_available=lambda: False),
+        version=SimpleNamespace(hip=None),
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_mps)
+    simulation.create_backend("wine")
+    assert requested[-1] is True
+

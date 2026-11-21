@@ -67,6 +67,7 @@ class PourConstraint:
     max_spill_ml: float = 0.1
     min_vessel_clearance_m: float = 0.0025
     upright_return: bool = True
+    return_position: tuple[float, float, float] | None = None
 
 
 @dataclass(frozen=True)

@@ -217,12 +217,17 @@ async def live_stream(request: Request, max_frames: int | None = Query(default=N
     )
 
 
+MAX_FRAME_BYTES = 10 * 1024 * 1024
+
+
 @app.post('/api/genesis/frame')
 async def genesis_frame(request: Request):
     """Accept one rendered frame from the simulation owner."""
     payload = await request.body()
     if not payload:
         raise HTTPException(400, 'empty frame')
+    if len(payload) > MAX_FRAME_BYTES:
+        raise HTTPException(413, 'frame too large')
     app.state.view_frame = {'jpeg': bytes(payload), 'time': time.time()}
     app.state.view_frame_seq = getattr(app.state, 'view_frame_seq', 0) + 1
     cond = _frame_condition()

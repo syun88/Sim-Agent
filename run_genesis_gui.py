@@ -94,11 +94,12 @@ def main() -> None:
     robot_id = get_profile(args.robot or selected_robot())['id']
     _install_thread_dump()
     print(f'Building {robot_id} on Genesis...', flush=True)
+    host_all_scenes = os.environ.get('OPENARM_HOST_ALL_SCENES', '0').strip().lower() in {'1', 'true', 'yes', 'on'}
     initial_scene = args.scene or os.environ.get('OPENARM_SCENE') or 'cubes'
     env = create_backend(
         initial_scene if robot_id == 'openarm_v2' else 'cubes',
         robot_id=robot_id,
-        host_all_scenes=(robot_id == 'openarm_v2'),
+        host_all_scenes=(host_all_scenes and robot_id == 'openarm_v2'),
     )
     env.step(200)
     # Ask the body itself whether it answers everything the skills will drive it with, and leave the answer
@@ -285,11 +286,11 @@ def main() -> None:
         client.post('/api/genesis/register', json={'viewer_id': viewer_id, 'provider': planner.configured_provider}).raise_for_status()
         env.close()
         try:
-            env = create_backend(profile, host_all_scenes=True)
+            env = create_backend(profile, host_all_scenes=host_all_scenes)
         except Exception:
             import genesis as gs
             gs.destroy()
-            env = create_backend('cubes', host_all_scenes=True)
+            env = create_backend('cubes', host_all_scenes=host_all_scenes)
             env.step_observer = observe_step
             executor = make_executor(env)
             publish(force=True)
@@ -318,11 +319,11 @@ def main() -> None:
         previous_scene = env.scene_profile
         env.close()
         try:
-            env = create_backend('cubes', robot_id=robot_id, host_all_scenes=(robot_id == 'openarm_v2'))
+            env = create_backend('cubes', robot_id=robot_id, host_all_scenes=(host_all_scenes and robot_id == 'openarm_v2'))
         except Exception:
             import genesis as gs
             gs.destroy()
-            env = create_backend(previous_scene, robot_id=current_id, host_all_scenes=(current_id == 'openarm_v2'))
+            env = create_backend(previous_scene, robot_id=current_id, host_all_scenes=(host_all_scenes and current_id == 'openarm_v2'))
             executor = make_executor(env)
             env.step_observer = observe_step
             publish(force=True)

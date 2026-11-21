@@ -91,7 +91,11 @@ class TaskExecutor:
         self.controller.cancelled=False
         before=self.world_state()
         results=[]
-        for arm in before['robot'].get('available_arms',['left','right']):
+        available_arms = list(before['robot'].get('available_arms', ['left', 'right']))
+        from backend.app.body import BodyExecutor, body_prototype_enabled
+        use_body_homing = not clear_contacts and body_prototype_enabled()
+        pending_body_arms = []
+        for arm in available_arms:
             if should_stop and should_stop():
                 return {'success':False,'status':'STOPPED','arms':results}
             held=self.skills.held_object(arm)
@@ -115,22 +119,22 @@ class TaskExecutor:
                 continue
             if emit:
                 emit('task_homing',status='HOMING',detail=f'{arm}: 物体の配置を維持してホームへ戻します。')
-            if not clear_contacts:
-                from backend.app.body import BodyExecutor, body_prototype_enabled
-
-                if body_prototype_enabled():
-                    body_res = BodyExecutor(self.env, self.controller).safe_retreat_empty_arms(
-                        min_clearance_m=0.040,
-                        target_clearance_m=0.015,
-                        prefer_home=True,
-                    )
-                    results = list(body_res.get("arms") or [])
-                    break
+            if use_body_homing:
+                pending_body_arms.append(arm)
+                continue
             result=self.skills.park_empty_arm(arm)
             results.append({'arm':arm,**result})
             if not result['success']:
                 return {'success':False,'status':'STOPPED' if self.controller.stop_requested() else 'FAILED',
                     'arms':results,'failure_category':result.get('error')}
+        if pending_body_arms:
+            body_res = BodyExecutor(self.env, self.controller).safe_retreat_empty_arms(
+                arms=tuple(pending_body_arms),
+                min_clearance_m=0.040,
+                target_clearance_m=0.015,
+                prefer_home=True,
+            )
+            results.extend(body_res.get("arms") or [])
         after=self.world_state()
         held={v.get('held_object') for k,v in before['robot'].items() if k in {'left_arm','right_arm'}}
         positions={o['id']:o['position'] for o in before['objects']}

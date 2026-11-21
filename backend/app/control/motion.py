@@ -9,12 +9,7 @@ import numpy as np
 from backend.app.control import reflex
 from backend.app.simulation.base import SimulationBackend
 from backend.app.simulation.openarm_v2.pose_planning import ik_seeds, plan_pose, solve_from_seed
-from backend.app.simulation.openarm_v2.definition import (
-    GRASP_ROTATION,
-    GRIPPER_CLOSED,
-    GRIPPER_OPEN,
-    SPAWN_ARM_QPOS,
-)
+from backend.app.simulation.openarm_v2.definition import GRASP_ROTATION
 from backend.app.simulation.transform import orientation_error
 
 # Motor targets need not cross the Python/engine boundary at the 1 kHz physics
