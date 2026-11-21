@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from backend.app.skills.robot_skills import SkillRunner
+from backend.app.skills.robot_skills import SkillError, SkillRunner
 
 DESIRED = np.array([0.48, 0.18, 1.14])
 
@@ -14,7 +14,7 @@ def _runner(*, achieved_offset, controller_success):
     object_position = DESIRED + np.array([achieved_offset, 0., 0.])
 
     def move(arm, target, rotation, **kwargs):
-        return SimpleNamespace(success=controller_success, error=None,
+        return SimpleNamespace(success=controller_success, error=None if controller_success else 'MOTION_BLOCKED',
                                position_error=abs(achieved_offset), rotation_error=0.)
 
     env = SimpleNamespace(
@@ -32,11 +32,64 @@ def _runner(*, achieved_offset, controller_success):
 
 
 def test_a_short_carry_inside_the_task_tolerance_is_a_placement():
-    """Measured 2026-11-09: the arm stopped 27 mm short of a zone centre; the zone allows 35 mm."""
+    """An explicit position-only task tolerance is not proof of a circular zone containment."""
     skills = _runner(achieved_offset=0.027, controller_success=False)
     result = skills._carry_to('left', 'red_cube', DESIRED, allow_error_m=0.035)
     assert result['accepted_within_task_tolerance_m'] == pytest.approx(0.035)
     assert result['position_error'] == pytest.approx(0.027)
+    assert result['accepted_controller_refusal'] == 'MOTION_BLOCKED'
+
+
+@pytest.mark.parametrize('reason', ['COLLISION_PATH', 'MOTION_DEVIATION', 'STOPPED', 'IK_FAILURE',
+                                  'STALE_MOTION_PLAN', 'INVALID_MOTION_PLAN', None])
+def test_task_tolerance_never_overrides_a_non_position_refusal(reason):
+    skills = _runner(achieved_offset=.001, controller_success=False)
+    skills.controller.move_to_site = lambda *a, **k: SimpleNamespace(
+        success=False, error=reason, position_error=.001, rotation_error=0.)
+    with pytest.raises(SkillError) as failed:
+        skills._carry_to('left', 'red_cube', DESIRED, allow_error_m=.029)
+    assert failed.value.category == (reason or 'IK_FAILURE')
+
+
+@pytest.mark.parametrize('reason', ['COLLISION_PATH', 'MOTION_DEVIATION', 'STOPPED',
+                                  'STALE_MOTION_PLAN', 'INVALID_MOTION_PLAN', None])
+def test_a_planned_fallback_does_not_retry_a_safety_stop_or_unknown_refusal(reason):
+    skills = _runner(achieved_offset=.001, controller_success=False)
+    skills.env.profile = {'chains': {'left': {'joints': ['one']}}}
+    skills._planned_carry = lambda *a: (np.zeros(7), np.eye(3))
+    calls = []
+
+    def move(*a, **k):
+        calls.append(k)
+        return SimpleNamespace(success=len(calls) > 1, error=reason, position_error=.001, rotation_error=0.)
+
+    skills.controller.move_to_site = move
+    with pytest.raises(SkillError) as failed:
+        skills._carry_to('left', 'red_cube', DESIRED, allow_error_m=.029)
+    assert failed.value.category == (reason or 'IK_FAILURE')
+    assert len(calls) == 1
+
+
+def test_task_tolerance_never_overrides_an_orientation_refusal():
+    skills = _runner(achieved_offset=.001, controller_success=False)
+    skills.controller.move_to_site = lambda *a, **k: SimpleNamespace(
+        success=False, error='MOTION_BLOCKED', position_error=.001, rotation_error=.3)
+    with pytest.raises(SkillError, match='Cannot carry'):
+        skills._carry_to('left', 'red_cube', DESIRED, allow_error_m=.029)
+
+
+def test_task_tolerance_never_waives_an_acted_reflex_even_with_a_position_error():
+    skills = _runner(achieved_offset=.027, controller_success=False)
+    skills.controller.move_to_site = lambda *a, **k: SimpleNamespace(
+        success=False, error='MOTION_BLOCKED', position_error=.027, rotation_error=0., reflex={'acted': True})
+    with pytest.raises(SkillError):
+        skills._carry_to('left', 'red_cube', DESIRED, allow_error_m=.035)
+
+
+def test_small_region_tolerance_is_not_widened_to_the_carry_default():
+    skills = _runner(achieved_offset=.005, controller_success=True)
+    with pytest.raises(SkillError, match='deviated'):
+        skills._carry_to('left', 'red_cube', DESIRED, allow_error_m=.002)
 
 
 def test_the_same_short_carry_without_a_task_tolerance_still_fails():

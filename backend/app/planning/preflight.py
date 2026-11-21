@@ -44,7 +44,8 @@ def _placement_questions(actions):
 _GRASP_OPS = ('pick', 'approach', 'place', 'handover')
 
 
-def arm_feasibility(env, controller, actions, *, arms=('left', 'right')) -> list[dict]:
+def arm_feasibility(env, controller, actions, *, arms=('left', 'right'),
+                    acquire_arms: dict[int, str] | None = None) -> list[dict]:
     """Whether the arm the plan names can actually reach the object, measured, with the alternative.
 
     Measured 2026-11-09: an instruction naming the right hand for a cube at y=+0.264 was attempted twelve
@@ -52,19 +53,36 @@ def arm_feasibility(env, controller, actions, *, arms=('left', 'right')) -> list
     honest answer is available before any motion: ask each arm, and say which one can.
     """
     rows = []
-    for action in actions:
-        if action.get('op') not in _GRASP_OPS or not action.get('object'):
+    acquired: dict[str, str] = {}
+    for index, action in enumerate(actions):
+        op = action.get('op')
+        obj = action.get('object')
+        if op not in _GRASP_OPS or not obj:
+            if op in {'throw', 'pour'} and obj:
+                acquired.pop(obj, None)
             continue
-        arm = action.get('arm')
+        if op in {'place', 'handover'} and obj in acquired and index not in (acquire_arms or {}):
+            if op == 'place':
+                acquired.pop(obj, None)
+            else:
+                acquired[obj] = action.get('receiver') or acquired[obj]
+            continue
+        arm = (acquire_arms or {}).get(index) or action.get('arm')
         if arm not in arms:
             continue
-        row = {'op': action.get('op'), 'object': action.get('object'), 'arm': arm, 'alternatives': {}}
+        if op == 'pick':
+            acquired[obj] = arm
+        elif op == 'handover':
+            acquired[obj] = action.get('receiver') or arm
+        elif op == 'place':
+            acquired.pop(obj, None)
+        row = {'op': op, 'object': obj, 'arm': arm, 'alternatives': {}}
         for candidate in (arm, *(name for name in arms if name != arm)):
             # The route the approach will actually need, which is a stronger question than "can the IK reach
             # the pinch pose": that weaker probe called an unreachable arm reachable six times in one round.
             try:
                 from backend.app.planning.capability_queries import approach_feasible
-                screened = approach_feasible(env, controller, candidate, action['object'])
+                screened = approach_feasible(env, controller, candidate, obj)
             except Exception as error:
                 screened = {'feasible': None, 'unknown': f'{type(error).__name__}: {error}'}
             row.setdefault('screen', {})[candidate] = screened
@@ -74,7 +92,7 @@ def arm_feasibility(env, controller, actions, *, arms=('left', 'right')) -> list
                     'unknown': screened.get('reason') or 'no screened approach route'}
                 continue
             try:
-                centre = np.asarray(env.object_pose(action['object'])[0], float)
+                centre = np.asarray(env.object_pose(obj)[0], float)
                 answers = [reachable(env, controller, candidate, pinch_point(candidate, centre, yaw), yaw,
                                      posture='canonical')
                            for yaw in ATTITUDE_YAWS_DEG]
@@ -103,11 +121,18 @@ def arm_feasibility(env, controller, actions, *, arms=('left', 'right')) -> list
     return rows
 
 
-def run_preflight(env, controller, plan) -> dict:
+def run_preflight(env, controller, plan, *, acquire_arms: dict[int, str] | None = None) -> dict:
     """Read-only queries about every relative placement in `plan`. Never moves the robot."""
     # Accept either an AgentPlan dump (`program.actions`) or a TaskProgram dump (`actions`).
     program = plan.get('program') if isinstance(plan.get('program'), dict) else plan
     actions = (program or {}).get('actions') or []
+    if acquire_arms is None and isinstance(plan, dict) and isinstance(plan.get('steps'), list):
+        inferred = {
+            s['action_index']: s['arm']
+            for s in plan['steps']
+            if s.get('skill') == 'approach_object' and s.get('action_index') is not None and s.get('arm')
+        }
+        acquire_arms = inferred or None
     questions = _placement_questions(actions)
     if env is None or controller is None:
         if not questions:
@@ -115,7 +140,7 @@ def run_preflight(env, controller, plan) -> dict:
                     'note': 'no relative placement to query'}
         return {'available': False, 'reason': 'no environment or controller to query',
                 'questions': len(questions), 'arms': []}
-    arms = arm_feasibility(env, controller, actions)
+    arms = arm_feasibility(env, controller, actions, acquire_arms=acquire_arms)
     try:
         from backend.app.planning.capability_queries import zone_reachability
         zones = zone_reachability(env, controller)

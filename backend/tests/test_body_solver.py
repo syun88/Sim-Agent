@@ -2,6 +2,7 @@
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
 from backend.app.planning import body_solver
 
@@ -34,6 +35,42 @@ def test_the_answer_does_not_depend_on_where_the_arm_is_standing():
     asked = [body_solver.solve_pose(env, controller, 'left', [0.45, 0.0, 1.05], np.eye(3),
                                     posture='canonical') for _ in range(3)]
     assert len({(item['ok'], tuple(item['solution'])) for item in asked}) == 1
+
+
+@pytest.mark.parametrize('posture', ['current', 'canonical'])
+def test_current_posture_answer_is_measured_again_after_moving(posture, monkeypatch):
+    # With no fixed postures, canonical queries fall back to an implicit current seed too.
+    if posture == 'canonical':
+        monkeypatch.setattr(body_solver, 'canonical_postures', lambda *a: [])
+    state = {'q': 0., 'calls': 0}
+    env, controller, _ = _body()
+    env.arm_qpos = lambda arm: np.full(7, state['q'])
+
+    def solve(arm, target, rotation, **kwargs):
+        state['calls'] += 1
+        return env.arm_qpos(arm), .001 if state['q'] == 0. else .05, 0.
+
+    controller.solve_ik = solve
+    first = body_solver.solve_pose(env, controller, 'left', [.45, 0., 1.05], np.eye(3), posture=posture)
+    state['q'] = 1.
+    second = body_solver.solve_pose(env, controller, 'left', [.45, 0., 1.05], np.eye(3), posture=posture)
+    assert first['ok'] is True and second['ok'] is False
+    assert second['solution'] == [1.] * 7
+    assert state['calls'] == 2
+
+
+def test_canonical_sweep_keeps_measuring_after_a_seed_returns_no_solution():
+    env, controller, _ = _body()
+
+    def solve(arm, target, rotation, **kwargs):
+        seed = kwargs['q_init']
+        return (None, float('inf'), 0.) if np.all(seed == 0.) else (seed, .05, 0.)
+
+    controller.solve_ik = solve
+    answer = body_solver.solve_pose(env, controller, 'left', [.45, 0., 1.05], np.eye(3))
+    assert answer['ok'] is False
+    assert answer['asked'] == 3
+    assert answer['residual_m'] == .05 and answer['solution'] is not None
 
 
 def test_a_pose_on_a_joint_limit_is_not_feasible():

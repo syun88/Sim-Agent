@@ -65,7 +65,9 @@ def goal_holds(goal: TaskGoal, state: dict) -> bool:
     if goal.type == 'placement':
         targets = {**TABLE_TARGETS, **{x['id']: x['position'] for x in state['targets']}}
         target = targets[goal.target]
-        return math.dist(obj['position'][:2], target[:2]) <= .04 and abs(obj['position'][2]-target[2]) <= .05
+        from backend.app.skills.placement_geometry import measure_snapshot
+        return (measure_snapshot(state, goal.object, goal.target)['contained'] is True
+                and abs(obj['position'][2]-target[2]) <= .05)
     reference = objects[goal.target]
     if goal.target in observed_holds(state).values() or reference.get('linear_speed_m_s', 0.) >= .02:
         return False

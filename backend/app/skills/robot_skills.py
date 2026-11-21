@@ -182,7 +182,10 @@ class SkillRunner:
         return self.env.pinch_established(obj, arm)
 
     def held_object(self, arm: str) -> str | None:
-        return next((obj for obj in self.env.frame().objects if self._pinch_established(obj, arm)), None)
+        names = getattr(self.env, "object_names", None)
+        if names is None:
+            names = self.env.frame().objects
+        return next((obj for obj in names if self._pinch_established(obj, arm)), None)
 
     def _require_hold(self, arm: str, obj: str) -> None:
         if not self._pinch_established(obj, arm):
@@ -543,7 +546,7 @@ class SkillRunner:
         started = time.perf_counter()
         def run():
             self.controller.wait_gripper(arm, False, 0.45)
-            measured = self.env.frame().grippers[arm]
+            measured = self.env.gripper_position(arm) if hasattr(self.env, "gripper_position") else self.env.frame().grippers[arm]
             from backend.app.simulation.openarm_v2.definition import GRIPPER_OPEN
             if abs(measured - self.env.gripper_target(arm, False)) > .08:
                 raise SkillError("GRIPPER_BLOCKED", "The gripper did not physically open")
@@ -555,7 +558,7 @@ class SkillRunner:
         def run():
             self.controller.wait_gripper(arm, True, 0.65)
             from backend.app.simulation.openarm_v2.definition import GRIPPER_CLOSED
-            measured = self.env.frame().grippers[arm]
+            measured = self.env.gripper_position(arm) if hasattr(self.env, "gripper_position") else self.env.frame().grippers[arm]
             if abs(measured - self.env.gripper_target(arm, True)) > .08 and self.held_object(arm) is None:
                 raise SkillError("GRIPPER_BLOCKED", "The empty gripper could not close")
             return {"closed": True, "measured_joint": measured}
@@ -684,19 +687,33 @@ class SkillRunner:
             desired_object, search = self._search_destination(arm, obj, target, requested, 'in')
             search['recovered_by_staging'] = True
         if search.get('chosen') == 'unreachable':
-            error = SkillError('DESTINATION_UNREACHABLE',
-                               f'No reachable point inside {target} for this arm')
+            category = ('REGION_GEOMETRY_UNKNOWN' if search.get('reason') == 'REGION_GEOMETRY_UNKNOWN'
+                        else 'DESTINATION_UNREACHABLE')
+            error = SkillError(category,
+                               f'No usable pose found in the bounded placement search inside {target} for {arm}')
             error.evidence = {'destination_search': search, 'reference_object': target, 'relation': 'in'}
             raise error
         from backend.app.skills import placement_accuracy
-        requirement = placement_accuracy.required_accuracy(self.env, obj, target, 'in')
+        requirement = placement_accuracy.required_accuracy(self.env, obj, target, 'in', point=desired_object)
         allow = requirement.get('required_m')
+        if allow is None:
+            error = SkillError('REGION_GEOMETRY_UNKNOWN', f'Cannot measure placement containment in {target}')
+            error.evidence = {'placement_requirement': requirement, 'destination_search': search}
+            raise error
         travel = desired_object.copy()
         travel[2] = 1.14
         self._carry_to(arm, obj, travel)
         placed = self._carry_to(arm, obj, desired_object, allow_error_m=allow,
                                 q_init=search.get('chosen_joints'))
-        return {**placed, 'destination_search': search, 'placement_requirement': requirement}
+        from backend.app.skills.placement_geometry import measure
+        arrived = measure(self.env, obj, target)
+        if arrived['contained'] is not True:
+            category = 'REGION_GEOMETRY_UNKNOWN' if arrived['contained'] is None else 'OUTSIDE_REQUESTED_REGION'
+            error = SkillError(category, f'The observed collision footprint is not confirmed inside {target}')
+            error.evidence = {'placement_geometry': arrived, 'destination_search': search}
+            raise error
+        return {**placed, 'destination_search': search, 'placement_requirement': requirement,
+                'placement_geometry': arrived}
 
     def _align_for_placement(self, arm: str, obj: str, rotation=None) -> None:
         """Rotate the held object's grasp to the placement attitude while it is still clear.
@@ -866,10 +883,12 @@ class SkillRunner:
                 desired, destination_search = self._reachable_destination(obj, target, relation, arm, distance_cm)
                 destination_search['recovered_by_staging'] = True
             if destination_search.get('chosen') == 'unreachable':
-                # Nothing inside the region could be reached: refuse with the measurements, do not place
-                # somewhere else and call it the same task.
-                error = SkillError('DESTINATION_UNREACHABLE',
-                                   f'No reachable point inside {target} for this arm')
+                # No sampled pose was usable: refuse with the measurements, do not place somewhere
+                # else and call it the same task. This is not a proof of physical impossibility.
+                category = ('REGION_GEOMETRY_UNKNOWN' if destination_search.get('reason') == 'REGION_GEOMETRY_UNKNOWN'
+                            else 'DESTINATION_UNREACHABLE')
+                error = SkillError(category,
+                                   f'No usable pose found in the bounded placement search inside {target} for {arm}')
                 error.evidence = {'destination_search': destination_search, 'reference_object': target,
                                   'relation': relation,
                                   **({'support_regrasp': regrasp} if regrasp is not None else {})}
@@ -900,16 +919,19 @@ class SkillRunner:
                     "stack_strategy": strategy if is_held_stationary else None}
         return self._skill("move_to_object", run, time.perf_counter())
 
-    def _receiver_frames(self, receiver: str, cube, cube_rotation, geometry, bias):
-        """The receiving hand's attitude, chosen by screening the routes it would need.
+    def _receiver_frames(self, receiver: str, cube, cube_rotation, geometry, bias, *,
+                         standoffs=RECEIVER_STANDOFF_CANDIDATES_M, target_obj: str | None = None):
+        """The receiving hand's attitude and standoff, chosen by screening (turn, standoff) routes.
 
         The coupled solve gives one relative attitude; a cube is four-fold symmetric, so the same grasp exists
-        at quarter turns. Each candidate is screened from the receiver's current posture through its pre-grasp
-        to the pinch, with the same clearance the pick uses; the first that clears wins, and the others are
-        recorded with the reason they lost.
+        at quarter turns. Each (turn, standoff) pair is screened from the receiver's current posture through its
+        pre-grasp to the pinch, with the same clearance the pick uses; the highest-clearance candidate wins
+        (breaking ties toward larger standoff), and the others are recorded with the reason they lost.
         """
         nominal = np.asarray(cube_rotation, float) @ np.asarray(geometry.receiver_relative_rotation, float)
-        if not callable(getattr(self.env, 'arm_kinematics', None)):
+        if (not callable(getattr(self.env, 'arm_kinematics', None))
+                or not callable(getattr(self.controller, 'solve_ik', None))
+                or not callable(getattr(self.env, 'arm_qpos', None))):
             # A body without kinematics cannot answer this question; keep the coupled solve's attitude rather
             # than failing the handover for want of a query.
             return nominal, {'searched': False, 'unknown': 'no kinematics on this body'}
@@ -921,37 +943,44 @@ class SkillRunner:
         from backend.app.skills.approach import NONCONTACT_CLEARANCE_M
         needed = NONCONTACT_CLEARANCE_M + required_clearance(receiver)
         objects = {name: self.env.object_pose(name) for name in self.env.frame().objects}
+        if target_obj:
+            objects[target_obj] = (np.asarray(cube, float), np.asarray(cube_rotation, float))
         allowed = {receiver: {f'openarm_{receiver}_ee_inner_finger', f'openarm_{receiver}_ee_outer_finger'}}
+        q_seed = getattr(geometry, 'receiver_seed', None)
+        rec_qpos = self.env.arm_qpos(receiver)
         considered = []
         best = None
         for turn in (0., 90., -90., 180.):
             rotation = nominal if turn == 0. else _attitude(turn) @ nominal
             site = (np.asarray(cube, float) + rotation @ np.array([0., 0., bias])
                     - rotation @ FINGERTIP_MIDPOINT[receiver])
-            pregrasp = site + rotation[:, 2] * .12
-            route = [self.env.arm_qpos(receiver)]
-            solved = True
-            for target in (pregrasp, site):
-                q, _, _ = self.controller.solve_ik(receiver, target, rotation)
-                if q is None:
-                    solved = False
-                    break
-                route.append(q)
-            if not solved:
-                considered.append({'turn_deg': turn, 'error': 'IK_FAILURE'})
+            q_site, err_site, _ = self.controller.solve_ik(receiver, site, rotation, q_init=q_seed)
+            if q_site is None or (err_site is not None and err_site >= .012):
+                considered.append({'turn_deg': turn, 'standoff_m': None, 'error': 'IK_FAILURE', 'stage': 'site'})
                 continue
-            gap = measure(route, objects, ceiling=.05) if measure is not None else None
-            screened = check is None or check(route, objects, allowed_contacts=allowed,
-                                              minimum_object_clearance=needed)
-            considered.append({'turn_deg': turn, 'clearance_m': gap, 'screened': bool(screened),
-                               'needed_m': needed})
-            if screened and (best is None or (gap is not None and gap > (best[1] or -9))):
-                best = (rotation, gap, turn)
+            for standoff in standoffs:
+                pregrasp = site + rotation[:, 2] * float(standoff)
+                q_pre, err_pre, _ = self.controller.solve_ik(receiver, pregrasp, rotation, q_init=q_seed)
+                if q_pre is None or (err_pre is not None and err_pre >= .012):
+                    considered.append({'turn_deg': turn, 'standoff_m': float(standoff),
+                                       'error': 'IK_FAILURE', 'stage': 'pregrasp'})
+                    continue
+                route = [rec_qpos, q_pre, q_site]
+                gap = measure(route, objects, ceiling=.05) if measure is not None else None
+                screened = check is None or check(route, objects, allowed_contacts=allowed,
+                                                  minimum_object_clearance=needed)
+                considered.append({'turn_deg': turn, 'standoff_m': float(standoff),
+                                   'clearance_m': gap, 'screened': bool(screened), 'needed_m': needed})
+                if screened:
+                    key = (gap if gap is not None else 0.0, float(standoff), -abs(turn))
+                    if best is None or key > best[0]:
+                        best = (key, rotation, gap, turn, float(standoff))
         if best is None:
-            return nominal, {'chosen_turn_deg': 0., 'searched': True, 'considered': considered,
+            return nominal, {'chosen_turn_deg': 0., 'chosen_standoff_m': None, 'searched': True,
+                             'considered': considered,
                              'fallback': 'nominal attitude (no candidate screened)'}
-        return best[0], {'chosen_turn_deg': best[2], 'clearance_m': best[1], 'searched': True,
-                         'considered': considered}
+        return best[1], {'chosen_turn_deg': best[3], 'chosen_standoff_m': best[4], 'clearance_m': best[2],
+                         'searched': True, 'considered': considered}
 
     def _stage_for_approach(self, arm: str, obj: str, centre, frames, evidence):
         """Find a posture from which the approach has a route, move there, and plan again.
@@ -1067,8 +1096,8 @@ class SkillRunner:
         """Carry the held object to a pose. ``attitude="free"`` lets the arm choose its orientation.
 
         `allow_error_m` is how far off the target this *task* tolerates, from the region the object is landing
-        in (`placement_accuracy`). Without it the carry's own 8 mm and the controller's 12 mm decide, which
-        measured 2026-11-09 refused placements whose 27 mm shortfall still landed inside a 35 mm zone.
+        in (`placement_accuracy`). Without it the carry's own 8 mm and the controller's 12 mm decide.
+        A candidate's geometric slack may relax position precision only; it cannot waive a safety refusal.
 
         A six-joint arm carries the attitude its pinch was validated in, and that is the default. An arm
         whose pinch frame is only achievable near the object cannot carry it any higher while keeping
@@ -1144,16 +1173,27 @@ class SkillRunner:
             guard_carry()
             if not result.success:
                 # A controller refusal is measured against the *task's* requirement before it fails the task:
-                # the arm landing 27 mm short inside a 35 mm zone is a placement, not a failure.
+                # position precision can be relaxed only within this candidate's measured geometric slack.
                 achieved = float(np.linalg.norm(self.env.object_pose(obj)[0] - np.asarray(desired, float)))
-                if allow_error_m is not None and achieved <= allow_error_m:
+                position_only = (result.error == 'MOTION_BLOCKED'
+                                 and result.position_error is not None
+                                 and result.position_error > getattr(self.env, 'motion_position_tolerance', .012)
+                                 and result.rotation_error is not None
+                                 and result.rotation_error <= getattr(self.env, 'motion_rotation_tolerance', .15)
+                                 and not (getattr(result, 'reflex', None) or {}).get('acted'))
+                # A geometric tolerance may relax position precision, never a safety/stop/unknown refusal.
+                if position_only and allow_error_m is not None and achieved <= allow_error_m:
                     return {"object": obj, "target": np.asarray(desired).tolist(),
                             "position": self.env.object_pose(obj)[0].tolist(), "position_error": achieved,
-                            "accepted_within_task_tolerance_m": float(allow_error_m)}
+                            "accepted_within_task_tolerance_m": float(allow_error_m),
+                            "accepted_controller_refusal": result.error,
+                            "evidence": self._motion_evidence(result, phase='carry')}
                 # The controller's own solve failing is what the planner-solved path is for: without this
                 # the fallback sits behind a raise that never lets it run (measured: the residuals were
                 # bit-identical with and without the plan, which is how the dead path was found).
-                if attempt == 0 and planned is not None:
+                if (attempt == 0 and planned is not None
+                        and result.error in {'IK_FAILURE', 'MOTION_BLOCKED'}
+                        and not (getattr(result, 'reflex', None) or {}).get('acted')):
                     continue
                 error = SkillError(result.error or "IK_FAILURE", f"Cannot carry {obj} to {np.round(desired, 4).tolist()} (EE {np.round(target, 4).tolist()}, position residual {result.position_error}, rotation residual {result.rotation_error})")
                 error.evidence = self._motion_evidence(result, object=obj, phase='carry')
@@ -1187,7 +1227,7 @@ class SkillRunner:
             # placement feasibility question is judged against it.
             from backend.app.skills import motion_accuracy
             motion_accuracy.record(arm, error, source='carry')
-            if error <= max(.008, allow_error_m or 0.):
+            if error <= (.008 if allow_error_m is None else allow_error_m):
                 return {"object": obj, "target": np.asarray(desired).tolist(), "position": actual.tolist(),
                         "position_error": error,
                         **({'accepted_within_task_tolerance_m': float(allow_error_m)}
@@ -1267,7 +1307,7 @@ class SkillRunner:
                 "sideways_shift_m": shifted, "vertical_shift_m": dropped,
                 "pinch_contacts": sorted(self._contact_fingers(obj, arm))}
 
-    def handover_object(self, arm: str | None, obj: str, receiver: str | None = None) -> dict:
+    def handover_object(self, arm: str | None, obj: str, receiver: str | None = None, *, exclude_meetings=()) -> dict:
         if arm is None:
             arm = next((side for side in ("left", "right") if self.held_object(side) == obj), None)
             if arm is None:
@@ -1278,7 +1318,12 @@ class SkillRunner:
             if not candidates:
                 raise SkillError("NO_RECEIVER_AVAILABLE", f"No empty arm available opposite {arm} to receive {obj}")
             receiver = candidates[0]
-        return self._skill("handover_object", lambda: self._handover(arm, obj, receiver), time.perf_counter())
+        fn = (
+            (lambda: self._handover(arm, obj, receiver, exclude_meetings=exclude_meetings))
+            if exclude_meetings
+            else (lambda: self._handover(arm, obj, receiver))
+        )
+        return self._skill("handover_object", fn, time.perf_counter())
 
     def _reachable_destination(self, obj: str, target: str, relation: str, arm: str, distance_cm=None):
         """Where to put the object, choosing among measured options inside the requested region.
@@ -1293,326 +1338,448 @@ class SkillRunner:
         return self._search_destination(arm, obj, target, requested, relation)
 
     def _search_destination(self, arm: str, obj: str, target: str, requested, relation: str):
-        """The same measurement for any requested placement point: a zone centre, a support offset, ..."""
+        """Bounded carry-pose screening. Neither IK nor typical error certifies physical transport."""
         from backend.app.planning.measurement_flags import enabled as _measured
-        search = {'requested': np.asarray(requested, float).tolist(), 'chosen': 'requested', 'considered': []}
+        from backend.app.planning.body_solver import pose_feasible, solve_pose, canonical_postures
+        from backend.app.skills import motion_accuracy, placement_accuracy
+        from backend.app.skills.placement_geometry import measure
+
+        requested = np.asarray(requested, float)
+        search = {'requested': requested.tolist(), 'chosen': 'requested', 'considered': [], 'skipped': [],
+                  'validation_scope': 'sampled_carry_pose_ik', 'estimate_only': True}
         if not _measured('destination_search'):
             search['search'] = 'disabled_by_flag'
             return requested, search
-        solve = getattr(self.controller, 'solve_ik', None)
-        if not callable(solve):
+        if not callable(getattr(self.controller, 'solve_ik', None)):
+            search.update(chosen='unmeasured', reason='IK_MEASUREMENT_UNKNOWN')
             return requested, search
+        expected = motion_accuracy.expected_error(arm, 'carry')
+        search['expected_carry_error_m'] = expected
+        zones = getattr(self.env.frame(), 'zones', {}) or {}
+        bounded = relation == 'in' or (relation == 'on' and target in zones)
+        best = None
 
-        from backend.app.skills import motion_accuracy
-        # The probe answers "can the IK put the end effector there". What the placement needs is "can the arm
-        # put it there and still land within tolerance" - so the probe has to leave room for how far this
-        # body actually lands when carrying. Measured 2026-11-09: an IK residual of 12 mm and an executed
-        # residual of 26 mm on the same carry, which is why the probe alone called an impossible point fine.
-        # The probe answers "can the IK put the end effector there". It does not answer "will the carry land
-        # within tolerance": measured 2026-11-09, an IK residual of 12 mm and an executed residual of 26 mm on
-        # the same carry. Gating on both would make almost every practical point infeasible while the motion
-        # tolerance itself is 12 mm, so the risk is *recorded* here and the carry remains the authority. A
-        # hard gate needs a per-task placement accuracy, which is not measured yet.
-        expected_carry_error = motion_accuracy.expected_error(arm, 'carry')
-        search['expected_carry_error_m'] = expected_carry_error
-        headroom = PLACEMENT_REACH_TOLERANCE_M
-
-        def _feasible(probe_margin):
-            """Whether landing here would be precise enough for this region (unknown counts as pass)."""
-            from backend.app.skills import placement_accuracy
-            answer = placement_accuracy.feasibility(
-                self.env, obj, target, relation, probe_residual_m=-probe_margin,
-                expected_error_m=expected_carry_error)
-            verdict = answer.get('feasible')
-            return True if verdict is None else bool(verdict)
-
-        def limit_margin_rad(configuration):
-            """How far the solved configuration sits from any joint limit, or None if unmeasurable."""
-            try:
-                limits = np.asarray(self.env.arm_limits(arm), float)
-            except Exception:
-                return None
-            q = np.asarray(configuration, float)
-            if q.shape != (limits.shape[0],):
-                return None
-            return float(np.min(np.minimum(q - limits[:, 0], limits[:, 1] - q)))
-
-        solutions = {}
-
-        def probe(point):
-            """Both halves of "can the arm hold this pose": IK residual and room left in the joints.
-
-            `solve_ik` returning no solution is a *measurement* - this arm cannot put its hand there - and must
-            not be read as "unknown". Measured 2026-11-09: it was read as unknown, the search gave up, and the
-            carry was then commanded to a point 254 mm out of reach, moving nothing.
-            """
-            aim, rotation, _offset = self._carry_aim(arm, obj, np.asarray(point, float))
-            from backend.app.planning.body_solver import pose_feasible
-            # The same owner the capability queries use, from the same posture policy, so "reachable here" and
-            # "reachable for this placement" cannot disagree about the same pose.
-            # Asked from where the arm is, because this answer decides a motion it is about to make; the
-            # layout question ("would any posture do?") is asked separately when staging.
+        def consider(point):
+            nonlocal best
+            offset = (point - requested).tolist()
+            if bounded:
+                geometry = measure(self.env, obj, target, point=point)
+                if geometry['contained'] is not True:
+                    reason = 'REGION_GEOMETRY_UNKNOWN' if geometry['contained'] is None else 'OUTSIDE_REQUESTED_REGION'
+                    search['skipped'].append({'point': point.tolist(), 'offset': offset,
+                                              'reason': reason, 'geometry': geometry})
+                    return
+            aim, rotation, _ = self._carry_aim(arm, obj, point)
             answer = pose_feasible(self.env, self.controller, arm, aim, rotation, posture='current')
-            if answer.get('feasible') is None:
-                return None, None
-            if answer.get('solution') is None:
-                return BLOCKED, None
-            solutions[tuple(np.round(np.asarray(point, float), 6))] = np.asarray(answer['solution'], float)
-            return -float(answer['residual_m']), answer.get('joint_limit_margin_rad')
+            residual, limit = answer.get('residual_m'), answer.get('joint_limit_margin_rad')
+            at_limit = limit is not None and limit < JOINT_LIMIT_MARGIN_RAD
+            reason = ('IK_MEASUREMENT_UNKNOWN' if answer.get('feasible') is None
+                      else 'NO_IK_SOLUTION' if answer.get('solution') is None
+                      else 'JOINT_LIMIT_MARGIN' if at_limit else None)
+            if residual is not None and not np.isfinite(residual):
+                residual, reason = None, 'IK_MEASUREMENT_UNKNOWN'
+            estimate = placement_accuracy.feasibility(
+                self.env, obj, target, relation, point=point,
+                probe_residual_m=residual, expected_error_m=expected)
+            search['considered'].append({'point': point.tolist(), 'offset': offset,
+                'margin_m': None if reason else (-residual if residual is not None else None),
+                'blocked_by_joint_limit': bool(at_limit), 'joint_limit_margin_rad': limit,
+                'blocked_reason': reason, 'feasibility': estimate})
+            if np.array_equal(point, requested):
+                search['feasibility'] = estimate
+                search['feasible_within_tolerance'] = estimate['feasible']
+            if (reason is None and residual is not None and residual <= PLACEMENT_REACH_TOLERANCE_M
+                    and estimate['feasible'] is True and (best is None or residual < best[1])):
+                best = (point.copy(), residual, answer['solution'], estimate)
 
-        #: Returned when the pose *was* solved but cannot be held: measured, and unusable - not unknown.
-        BLOCKED = object()
-
-        def usable(point):
-            value, limit = probe(point)
-            if value is None:
-                return None
-            if limit is not None and limit < JOINT_LIMIT_MARGIN_RAD:
-                # The IK solves, but the arm would have to sit on a joint limit to hold it. Measured
-                # 2026-11-09: a pose like this was declared unmeasurable, the search gave up, and the carry
-                # then failed 28 mm short of the point it should never have been sent to.
-                return BLOCKED
-            return value
-
-        def margin(point):
-            return usable(point)
-
-        def numeric(value):
-            """A JSON-safe number for the evidence, and whether the sample was usable."""
-            if value is BLOCKED:
-                return None, False
-            return value, True
-
-        requested_value = margin(requested)
-        best_point = np.asarray(requested, float)
-        best_margin, usable_requested = numeric(requested_value)
-        _requested_value, _requested_limit = probe(requested)
-        search['considered'].append({'offset': [0., 0.], 'margin_m': best_margin,
-                                     'blocked_by_joint_limit': requested_value is BLOCKED,
-                                     'joint_limit_margin_rad': _requested_limit})
-        chosen_joints = solutions.get(tuple(np.round(best_point, 6)))
-        search['chosen_joints'] = None if chosen_joints is None else chosen_joints.tolist()
-        if usable_requested and best_margin is not None:
-            from backend.app.skills import placement_accuracy
-            # How precisely this placement has to land, measured from the region it lands on: a zone has
-            # tens of millimetres of freedom, a cube stacked on a cube needs its centre over the support.
-            search['feasibility'] = placement_accuracy.feasibility(
-                self.env, obj, target, relation, probe_residual_m=-best_margin,
-                expected_error_m=expected_carry_error)
-            search['feasible_within_tolerance'] = search['feasibility']['feasible']
-        if requested_value is None:
-            # Reachability could not be measured here; the carry itself is the authority, as before.
-            search['chosen'] = 'unmeasured'
-            return requested, search
-        if usable_requested and best_margin >= -headroom and _feasible(best_margin):
-            return requested, search
-        if requested_value is BLOCKED:
-            # Known to be unusable (it would need a joint limit): search the region instead of commanding it.
-            search['chosen'] = 'requested_blocked'
-        # How much room the region itself has: a zone's own extent, or the support face minus the object.
-        try:
-            region = np.asarray(self.env.object_bounds(target), float)
-            half = (region[1, :2] - region[0, :2]) / 2.
-        except Exception:
+        consider(requested)
+        if best is None:
             half = np.zeros(2)
-        if relation == 'on':
             try:
-                support = np.asarray(self.env.object_bounds(target), float)
-                held = np.asarray(self.env.object_bounds(obj), float)
-                half = np.maximum(0., (support[1, :2] - support[0, :2] - (held[1, :2] - held[0, :2])) / 2. - .003)
-            except Exception:
-                half = np.zeros(2)
-        # Before giving up: would standing somewhere else reach it? A fixed set of postures, so the answer does
-        # not depend on the current stance (see capability_queries.canonical_postures).
-        stage_posture = None
-        try:
-            from backend.app.planning.capability_queries import canonical_postures
-            aim_now, rotation_now, _ = self._carry_aim(arm, obj, np.asarray(requested, float))
-            for posture in canonical_postures(self.env, arm):
-                try:
-                    candidate, residual, _ = solve(arm, aim_now, rotation_now, q_init=posture)
-                except Exception:
-                    continue
-                if candidate is not None and residual is not None and residual <= PLACEMENT_REACH_TOLERANCE_M:
-                    stage_posture = np.asarray(posture, float).tolist()
-                    search['stage_residual_m'] = float(residual)
-                    break
-        except Exception:
-            stage_posture = None
-        search['stage_posture'] = stage_posture
+                region = np.asarray(self.env.object_bounds(target), float)
+                search['region_bounds_m'] = region.tolist()
+                half = (region[1, :2] - region[0, :2]) / 2.
+                if relation == 'on' and not bounded:
+                    held = np.asarray(self.env.object_bounds(obj), float)
+                    half = np.maximum(0., half - (held[1, :2] - held[0, :2]) / 2. - .003)
+            except Exception as error:
+                search['region_unknown'] = f'{type(error).__name__}: {error}'
+            reach = float(min(.02, np.max(half))) if np.any(half > 0) else 0.
+            if relation not in {'in', 'on'}:
+                reach = 0.  # A directional/distance request is not a region that may be shifted.
+            if reach > 0:
+                for step in (reach, reach / 2.):
+                    for axis, sign in ((0, 1.), (0, -1.), (1, 1.), (1, -1.)):
+                        point = requested.copy()
+                        point[axis] += sign * step
+                        consider(point)
+                    if best is not None:
+                        break
+            else:
+                reason = 'REGION_GEOMETRY_UNKNOWN' if search.get('region_unknown') else 'REGION_HAS_NO_ALTERNATIVE'
+                search['reason'] = reason
+                search['skipped'].append({'scope': 'region_offsets', 'reason': reason})
 
-        reach = float(min(.02, np.max(half))) if np.any(half > 0) else 0.
-        if reach <= 0:
-            # The region has no room beyond the object, so there is no alternative to measure: the requested
-            # point is the only one, and it is not reachable.
+        if best is not None:
+            point, residual, joints, estimate = best
+            search.update(chosen='requested' if np.array_equal(point, requested) else 'offset_inside_region',
+                          chosen_point=point.tolist(), chosen_joints=joints,
+                          margin_m=-residual, feasibility=estimate, feasible_within_tolerance=estimate['feasible'])
+            return point, search
+
+        if not search['considered']:
             search['chosen'] = 'unreachable'
-            search['reason'] = 'REGION_HAS_NO_ALTERNATIVE'
+            if any(row.get('reason') == 'REGION_GEOMETRY_UNKNOWN' for row in search['skipped']):
+                search['reason'] = 'REGION_GEOMETRY_UNKNOWN'
+            search.setdefault('reason', 'NO_USABLE_SAMPLED_POINT')
             return requested, search
-        for step in (reach, reach / 2.):
-            for axis, sign in ((0, 1.), (0, -1.), (1, 1.), (1, -1.)):
-                offset = np.zeros(3)
-                offset[axis] = sign * step
-                point = np.asarray(requested, float) + offset
-                value, value_usable = numeric(margin(point))
-                search['considered'].append({'offset': offset.tolist(), 'margin_m': value,
-                                             'blocked_by_joint_limit': margin(point) is BLOCKED})
-                if value is not None and value_usable and (best_margin is None or value > best_margin):
-                    best_point, best_margin = point, value
-            if best_margin is not None and best_margin >= -headroom and _feasible(best_margin):
+
+        # Seed-only staging proposals are not executed paths. The guarded staging motion owns execution.
+        search['stage_posture'] = None
+        search['staging_considered'] = []
+        aim, rotation, _ = self._carry_aim(arm, obj, requested)
+        for posture in canonical_postures(self.env, arm):
+            answer = solve_pose(self.env, self.controller, arm, aim, rotation, seed=posture)
+            search['staging_considered'].append({'posture': posture.tolist(), 'answer': answer})
+            if answer.get('ok') is True:
+                search['stage_posture'] = posture.tolist()
+                search['stage_residual_m'] = answer['residual_m']
                 break
-        requested_margin, _ = numeric(margin(requested))
-        if (best_margin is not None and best_margin >= -headroom and _feasible(best_margin)
-                and (requested_margin is None or best_margin > requested_margin)):
-            search['chosen'] = 'offset_inside_region'
-            search['chosen_point'] = best_point.tolist()
-            search['margin_m'] = best_margin
-            return best_point, search
         search['chosen'] = 'unreachable'
+        search.setdefault('reason', 'NO_USABLE_SAMPLED_POINT')
         return requested, search
 
-    def _handover(self, arm: str, obj: str, receiver: str) -> dict:
+    def _handover(self, arm: str, obj: str, receiver: str, *, exclude_meetings=()) -> dict:
         if receiver not in {"left", "right"} or receiver == arm:
             raise SkillError("INVALID_PLAN", "Handover requires different giver and receiver arms")
         self._require_hold(arm, obj)
         if self.held_object(receiver):
             raise SkillError("HAND_OCCUPIED", f"The receiving {receiver} hand is occupied")
-        from backend.app.simulation.openarm_v2.handover import plan_handover_geometry
+        from backend.app.simulation.openarm_v2.handover import plan_handover_candidates
+
         # A rearward table pinch leaves the other part of the face available to the receiver.
-        # For a previously held cube, adapt the receiving depth to the measured grasp instead.
+        # Derive bounded bias candidates from the observed grasp and object bounds instead of one fixed depth.
         ee, rotation = self.env.ee_pose(arm)
         cube, cube_rotation = self.env.object_pose(obj)
         pad_bias = float((cube_rotation.T @ (ee + rotation @ FINGERTIP_MIDPOINT[arm] - cube))[0])
-        bias = float(np.clip(.03 + pad_bias, .015, .025))
+        nominal_bias = float(np.clip(.03 + pad_bias, .015, .025))
+        bias_candidates = [nominal_bias]
+        half_span = None
+        bounds_fn = getattr(self.env, 'object_bounds', None)
+        if callable(bounds_fn):
+            try:
+                bounds = np.asarray(bounds_fn(obj), float)
+                half_span = float(np.min((bounds[1] - bounds[0])[:2]) / 2.)
+            except Exception:
+                half_span = None
+        lo_bias = .012
+        hi_bias = max(lo_bias, min(.028, (half_span - .003) if half_span is not None else .025))
+        alt_delta = -0.005 if nominal_bias > 0.018 else 0.005
+        alt_bias = float(np.clip(nominal_bias + alt_delta, lo_bias, hi_bias))
+        if abs(alt_bias - nominal_bias) > 1e-4:
+            bias_candidates.append(alt_bias)
+
         try:
-            geometry = plan_handover_geometry(self.env, arm, obj, receiver_bias=bias)
+            candidates = plan_handover_candidates(
+                self.env, arm, obj,
+                receiver_biases=bias_candidates,
+                exclude_meetings=exclude_meetings,
+            )
         except ValueError as exc:
             raise SkillError("HANDOVER_UNREACHABLE", str(exc)) from None
-        offset = rotation.T @ (cube - ee)
-        donor_site = geometry.position - geometry.donor_rotation @ offset
-        donor_positions, donor_rotations = [], []
-        if self.controller.motion_speed != 1.:
-            from scipy.spatial.transform import Rotation, Slerp
-            arc = Slerp([0., 1.], Rotation.from_matrix(np.stack([rotation, geometry.donor_rotation])))
-            angle = Rotation.from_matrix(geometry.donor_rotation @ rotation.T).magnitude()
-            count = max(2, int(np.ceil(max(angle / .25, np.linalg.norm(geometry.position - cube) / .025))))
-            for alpha in np.linspace(0., 1., count + 1)[1:-1]:
-                attitude = arc(alpha).as_matrix()
-                center = (1. - alpha) * cube + alpha * geometry.position
-                donor_positions.append(center - attitude @ offset)
-                donor_rotations.append(attitude)
-        # Nominal trajectory speed: a handover is a large, free-space swing, and at 6x the arm trailed its own
-        # planned path by 110 mm on the park leg and 78 mm here (measured 2026-11-10). Speed buys nothing on a
-        # leg that ends in a two-handed meeting, and the reflex refuses it.
-        moved = self.controller.move_to_site(arm, donor_site, geometry.donor_rotation,
-            q_init=geometry.donor_seed, via=donor_positions, via_rotations=donor_rotations,
-            trajectory_speed=1., phase='carry', on_sample=lambda: self._require_hold(arm, obj))
-        if not moved.success:
-            error = SkillError(moved.error or "IK_FAILURE", "Donor could not reach the coupled handover pose")
-            error.evidence = self._motion_evidence(moved, object=obj, phase='handover_donor')
-            raise error
-        self.env.step(max(1, round(600 / self.controller.motion_speed)))
-        self._require_hold(arm, obj)
-        self.controller.wait_gripper(receiver, False, .5)
-        cube, cube_rotation = self.env.object_pose(obj)
-        # Which way the receiving hand comes in is a measured choice, the same way the pick attitude is: the
-        # mirrored attitude from the coupled solve is the nominal one, and the other three quarter turns are
-        # equivalent for a cube. Measured 2026-11-10: a fixed receiving attitude is what made handover fail
-        # with HANDOVER_UNREACHABLE in layouts where another approach was clear.
-        receiving_rotation, receiver_search = self._receiver_frames(
-            receiver, cube, cube_rotation, geometry, bias)
-        site = cube + receiving_rotation @ np.array([0., 0., bias]) - receiving_rotation @ FINGERTIP_MIDPOINT[receiver]
-        # How far back the receiving hand waits is a reachability question, not a constant: the nominal 120 mm
-        # is where a comfortable approach starts, but a layout where the receiver is near the end of its reach
-        # cannot solve there while it can solve closer in. Measured 2026-11-10: a fixed 120 mm is what failed as
-        # "Receiver could not reach the handover standoff", and that refusal is what keeps the donor grasping
-        # 15 mm off centre (which in turn pushes the cube 8 mm during the donor's approach).
-        pregrasp, receiver_standoff = None, {'candidates': [], 'chosen_m': None}
-        solve = getattr(self.controller, 'solve_ik', None)
-        if not callable(solve):
-            # A controller that cannot answer an IK question gets the nominal distance rather than a refusal:
-            # the question is unavailable, and unavailable is not a measured no.
-            pregrasp = site + receiving_rotation[:, 2] * RECEIVER_STANDOFF_CANDIDATES_M[0]
-            receiver_standoff.update({'chosen_m': RECEIVER_STANDOFF_CANDIDATES_M[0],
-                                      'unsolved': 'controller has no IK solver'})
-        for distance in (RECEIVER_STANDOFF_CANDIDATES_M if pregrasp is None and callable(solve) else ()):
-            candidate = site + receiving_rotation[:, 2] * distance
-            solved, residual, _ = self.controller.solve_ik(receiver, candidate, receiving_rotation,
-                                                          q_init=geometry.receiver_seed)
-            reachable = solved is not None and residual is not None and residual < .012
-            receiver_standoff['candidates'].append({'distance_m': float(distance), 'reachable': reachable})
-            if reachable:
-                pregrasp, receiver_standoff['chosen_m'] = candidate, float(distance)
-                break
-        if pregrasp is None:
-            error = SkillError("HANDOVER_UNREACHABLE",
-                               "Receiver cannot reach any handover standoff")
-            error.evidence = {'receiver_standoff': receiver_standoff, 'object': obj,
-                              'phase': 'handover_standoff'}
-            raise error
-        # A joint interpolation straight to the cube sweeps an open finger through it.
-        # First stay outside the donor, then insert along a measured Cartesian line.
-        result = self.controller.move_to_site(receiver, pregrasp, receiving_rotation,
-                                              q_init=geometry.receiver_seed, trajectory_speed=1.,
-                                              phase='carry')
-        if not result.success:
-            error = SkillError(result.error or "IK_FAILURE", "Receiver could not reach the handover standoff")
-            error.evidence = {**self._motion_evidence(result, object=obj, phase='handover_receiver'),
-                              'receiver_standoff': receiver_standoff}
-            raise error
-        self.env.step(max(1, round(200 / self.controller.motion_speed)))
-        self._require_hold(arm, obj)
-        insertion = [(1 - alpha) * pregrasp + alpha * site for alpha in np.linspace(0., 1., 13)[1:]]
-        destinations = insertion if self.controller.motion_speed == 1. else [site]
-        for target in destinations:
-            result = self.controller.move_to_site(receiver, target, receiving_rotation,
-                via=insertion[:-1] if self.controller.motion_speed != 1. else None,
-                trajectory_speed=1., phase='carry', on_sample=lambda: self._require_hold(arm, obj))
-            if not result.success:
-                raise SkillError(result.error or "IK_FAILURE", "Receiver was blocked during the straight insertion")
+
+        initial_grasp_rotation = rotation.T @ cube_rotation
+        solve_ik = getattr(self.controller, 'solve_ik', None)
+        can_prescreen = (
+            callable(getattr(self.env, 'arm_kinematics', None))
+            and callable(solve_ik)
+            and callable(getattr(self.env, 'arm_qpos', None))
+        )
+        prescreen_log = []
+        pred_offset = rotation.T @ (cube - ee)
+
+        def _iter_handover_candidates():
+            if not can_prescreen:
+                yield from candidates
+                return
+            ik_ok_candidates = []
+            unscreened_candidates = []
+            for cand_idx, cand in enumerate(candidates):
+                pred_rot = cand.donor_rotation @ initial_grasp_rotation
+                pred_donor_site = cand.position - cand.donor_rotation @ pred_offset
+                _, dq_err, _ = solve_ik(arm, pred_donor_site, cand.donor_rotation, q_init=cand.donor_seed)
+                withdraw_target = pred_donor_site + cand.donor_rotation[:, 2] * .08
+                wq, wq_err, _ = solve_ik(arm, withdraw_target, cand.donor_rotation, q_init=cand.donor_seed)
+                donor_withdraw_ok = wq is not None and (wq_err is None or wq_err < .012)
+                donor_site_ok = dq_err is None or dq_err < .012
+                rec_rot, pre_search = self._receiver_frames(
+                    receiver, cand.position, pred_rot, cand, cand.receiver_bias, target_obj=obj
+                )
+                clearance_ok = pre_search.get('chosen_standoff_m') is not None
+                rec_standoff_ok = clearance_ok
+                if not rec_standoff_ok:
+                    rec_site = (
+                        cand.position
+                        + rec_rot @ np.array([0., 0., cand.receiver_bias])
+                        - rec_rot @ FINGERTIP_MIDPOINT[receiver]
+                    )
+                    for dist in RECEIVER_STANDOFF_CANDIDATES_M:
+                        rq, rq_err, _ = solve_ik(
+                            receiver, rec_site + rec_rot[:, 2] * float(dist), rec_rot, q_init=cand.receiver_seed
+                        )
+                        if rq is not None and rq_err is not None and rq_err < .012:
+                            rec_standoff_ok = True
+                            break
+                ik_ok = donor_site_ok and donor_withdraw_ok and rec_standoff_ok
+                prescreen_log.append({
+                    'rank': cand_idx,
+                    'name': (cand.meeting or {}).get('chosen'),
+                    'receiver_bias': cand.receiver_bias,
+                    'residual': cand.residual,
+                    'screened': clearance_ok and donor_withdraw_ok,
+                    'ik_ok': ik_ok,
+                    'donor_withdraw_ok': donor_withdraw_ok,
+                    'receiver_standoff_ok': rec_standoff_ok,
+                    'chosen_turn_deg': pre_search.get('chosen_turn_deg'),
+                    'chosen_standoff_m': pre_search.get('chosen_standoff_m'),
+                    'clearance_m': pre_search.get('clearance_m'),
+                })
+                if clearance_ok and donor_withdraw_ok:
+                    yield cand
+                elif ik_ok:
+                    ik_ok_candidates.append(cand)
+                else:
+                    unscreened_candidates.append(cand)
+            yield from ik_ok_candidates
+            yield from unscreened_candidates
+
+        tried_candidates = []
+        last_error = None
+        total_candidates = len(candidates)
+        for idx, geometry in enumerate(_iter_handover_candidates()):
+            cand_name = (geometry.meeting or {}).get('chosen')
+            bias = float(geometry.receiver_bias)
+            has_next = (idx + 1) < total_candidates
+
+            def fail_or_next(err: SkillError, stage: str, *, retract_receiver_to=None):
+                nonlocal last_error
+                if retract_receiver_to is not None:
+                    try:
+                        self.controller.wait_gripper(receiver, False, .35)
+                        self.controller.move_to_site(
+                            receiver, retract_receiver_to, receiving_rotation,
+                            trajectory_speed=1., phase='carry',
+                        )
+                    except Exception:
+                        pass
+                err.evidence = {
+                    **(err.evidence or {}),
+                    'object': obj,
+                    'meeting': geometry.meeting,
+                    'receiver_grasp_bias': bias,
+                    'bias_candidates': bias_candidates,
+                    'prescreened_candidates': list(prescreen_log),
+                }
+                tried_candidates.append({
+                    'name': cand_name,
+                    'receiver_bias': bias,
+                    'stage': stage,
+                    'error': err.category,
+                    'detail': str(err),
+                })
+                err.evidence['tried_candidates'] = list(tried_candidates)
+                last_error = err
+                if has_next and self._pinch_established(obj, arm):
+                    return True
+                raise err
+
+            ee_cur, rot_cur = self.env.ee_pose(arm)
+            cube_cur, _ = self.env.object_pose(obj)
+            offset = rot_cur.T @ (cube_cur - ee_cur)
+            donor_site = geometry.position - geometry.donor_rotation @ offset
+            donor_positions, donor_rotations = [], []
+            if self.controller.motion_speed != 1.:
+                from scipy.spatial.transform import Rotation, Slerp
+                arc = Slerp([0., 1.], Rotation.from_matrix(np.stack([rot_cur, geometry.donor_rotation])))
+                angle = Rotation.from_matrix(geometry.donor_rotation @ rot_cur.T).magnitude()
+                count = max(2, int(np.ceil(max(angle / .25, np.linalg.norm(geometry.position - cube_cur) / .025))))
+                for alpha in np.linspace(0., 1., count + 1)[1:-1]:
+                    attitude = arc(alpha).as_matrix()
+                    center = (1. - alpha) * cube_cur + alpha * geometry.position
+                    donor_positions.append(center - attitude @ offset)
+                    donor_rotations.append(attitude)
+            # Nominal trajectory speed: a handover is a large, free-space swing, and at 6x the arm trailed its own
+            # planned path by 110 mm on the park leg and 78 mm here (measured 2026-11-10). Speed buys nothing on a
+            # leg that ends in a two-handed meeting, and the reflex refuses it.
+            moved = self.controller.move_to_site(
+                arm, donor_site, geometry.donor_rotation,
+                q_init=geometry.donor_seed, via=donor_positions, via_rotations=donor_rotations,
+                trajectory_speed=1., phase='carry', on_sample=lambda: self._require_hold(arm, obj),
+            )
+            if not moved.success:
+                err = SkillError(moved.error or "IK_FAILURE", "Donor could not reach the coupled handover pose")
+                err.evidence = self._motion_evidence(moved, object=obj, phase='handover_donor')
+                if fail_or_next(err, 'donor_move'):
+                    continue
+            self.env.step(max(1, round(600 / self.controller.motion_speed)))
             self._require_hold(arm, obj)
-        displacement = float(np.linalg.norm(self.env.object_pose(obj)[0] - cube))
-        if displacement > .006:
-            raise SkillError("HANDOVER_APPROACH_COLLISION", f"Receiver displaced the held cube by {displacement * 1000:.1f} mm")
-        self.controller.wait_gripper(receiver, True, .65)
-        receiving_contacts = sorted(self._contact_fingers(obj, receiver))
-        # Adaptive pinch recovery for irregular contact geometry:
-        # If the initial pinch touches only one finger pad (or misses slightly due to angle/offset),
-        # do not rigidly abort. Perform local adaptive micro-adjustments in depth before giving up.
-        if not self._pinch_established(obj, receiver):
-            for retry in range(3):
-                self.controller.wait_gripper(receiver, False, .35)
-                self.env.step(max(1, round(50 / self.controller.motion_speed)))
-                adjustment = receiving_rotation @ np.array([0., 0., 0.003 * (retry + 1)])
-                self.controller.move_to_site(receiver, site + adjustment, receiving_rotation,
-                                             on_sample=lambda: self._require_hold(arm, obj))
-                self.controller.wait_gripper(receiver, True, .65)
-                receiving_contacts = sorted(self._contact_fingers(obj, receiver))
-                if self._pinch_established(obj, receiver):
+            self.controller.wait_gripper(receiver, False, .5)
+            cube, cube_rotation = self.env.object_pose(obj)
+            # Which way the receiving hand comes in is a measured choice, the same way the pick attitude is: the
+            # mirrored attitude from the coupled solve is the nominal one, and the other three quarter turns are
+            # equivalent for a cube. Measured 2026-11-10: a fixed receiving attitude is what made handover fail
+            # with HANDOVER_UNREACHABLE in layouts where another approach was clear.
+            receiving_rotation, receiver_search = self._receiver_frames(
+                receiver, cube, cube_rotation, geometry, bias, target_obj=obj
+            )
+            site = cube + receiving_rotation @ np.array([0., 0., bias]) - receiving_rotation @ FINGERTIP_MIDPOINT[receiver]
+            pregrasp, receiver_standoff = None, {'candidates': [], 'chosen_m': None}
+            chosen_standoff = receiver_search.get('chosen_standoff_m')
+            if chosen_standoff is not None:
+                pregrasp = site + receiving_rotation[:, 2] * float(chosen_standoff)
+                receiver_standoff = {
+                    'candidates': [
+                        {
+                            'distance_m': row.get('standoff_m'),
+                            'turn_deg': row.get('turn_deg'),
+                            'reachable': bool(row.get('screened')),
+                            'clearance_m': row.get('clearance_m'),
+                        }
+                        for row in (receiver_search.get('considered') or [])
+                        if row.get('standoff_m') is not None
+                    ],
+                    'chosen_m': float(chosen_standoff),
+                    'from_receiver_frames': True,
+                }
+            else:
+                solve = getattr(self.controller, 'solve_ik', None)
+                if not callable(solve):
+                    # A controller that cannot answer an IK question gets the nominal distance rather than a refusal:
+                    # the question is unavailable, and unavailable is not a measured no.
+                    pregrasp = site + receiving_rotation[:, 2] * RECEIVER_STANDOFF_CANDIDATES_M[0]
+                    receiver_standoff.update({'chosen_m': RECEIVER_STANDOFF_CANDIDATES_M[0],
+                                              'unsolved': 'controller has no IK solver'})
+                for distance in (RECEIVER_STANDOFF_CANDIDATES_M if pregrasp is None and callable(solve) else ()):
+                    candidate = site + receiving_rotation[:, 2] * distance
+                    solved, residual, _ = self.controller.solve_ik(receiver, candidate, receiving_rotation,
+                                                                  q_init=geometry.receiver_seed)
+                    reachable = solved is not None and residual is not None and residual < .012
+                    receiver_standoff['candidates'].append({'distance_m': float(distance), 'reachable': reachable})
+                    if reachable:
+                        pregrasp, receiver_standoff['chosen_m'] = candidate, float(distance)
+                        break
+            if pregrasp is None:
+                err = SkillError("HANDOVER_UNREACHABLE", "Receiver cannot reach any handover standoff")
+                err.evidence = {'receiver_standoff': receiver_standoff, 'receiver_search': receiver_search,
+                                'phase': 'handover_standoff'}
+                if fail_or_next(err, 'receiver_standoff'):
+                    continue
+            # A joint interpolation straight to the cube sweeps an open finger through it.
+            # First stay outside the donor, then insert along a measured Cartesian line.
+            result = self.controller.move_to_site(receiver, pregrasp, receiving_rotation,
+                                                  q_init=geometry.receiver_seed, trajectory_speed=1.,
+                                                  phase='carry')
+            if not result.success:
+                err = SkillError(result.error or "IK_FAILURE", "Receiver could not reach the handover standoff")
+                err.evidence = {**self._motion_evidence(result, object=obj, phase='handover_receiver'),
+                                'receiver_standoff': receiver_standoff, 'receiver_search': receiver_search}
+                if fail_or_next(err, 'receiver_standoff_move', retract_receiver_to=pregrasp):
+                    continue
+            self.env.step(max(1, round(200 / self.controller.motion_speed)))
+            self._require_hold(arm, obj)
+            insertion = [(1 - alpha) * pregrasp + alpha * site for alpha in np.linspace(0., 1., 13)[1:]]
+            destinations = insertion if self.controller.motion_speed == 1. else [site]
+            insert_failed = None
+            for target in destinations:
+                result = self.controller.move_to_site(
+                    receiver, target, receiving_rotation,
+                    via=insertion[:-1] if self.controller.motion_speed != 1. else None,
+                    trajectory_speed=1., phase='carry', on_sample=lambda: self._require_hold(arm, obj),
+                )
+                if not result.success:
+                    insert_failed = result
                     break
-        if not self._pinch_established(obj, receiver):
-            raise SkillError("HANDOVER_NO_RECEIVER_PINCH", f"No two-finger pinch by {receiver}: {receiving_contacts}")
-        donor_contacts = sorted(self._contact_fingers(obj, arm))
-        self.controller.wait_gripper(arm, False, .4)
-        donor_ee, donor_rotation = self.env.ee_pose(arm)
-        result = self.controller.move_to_site(arm, donor_ee + donor_rotation[:, 2] * .08, donor_rotation)
-        if not result.success:
-            raise SkillError(result.error or "MOTION_BLOCKED", "Donor failed to withdraw after releasing")
-        if self.env.object_contacts(obj, arm):
-            raise SkillError("HANDOVER_DONOR_CONTACT", "Donor still touches the transferred cube")
-        self._require_hold(receiver, obj)
-        before = self.env.object_pose(obj)[0].copy()
-        self._carry_to(receiver, obj, before + [0., 0., VERIFICATION_LIFT])
-        after = self.env.object_pose(obj)[0]
-        rose = float(after[2] - before[2])
-        if rose < VERIFICATION_LIFT * VERIFICATION_FOLLOW_RATIO:
-            raise SkillError("HANDOVER_LOST", "Cube did not follow the receiver after donor released")
-        return {"object": obj, "giver": arm, "receiver": receiver,
+                self._require_hold(arm, obj)
+            if insert_failed is not None:
+                err = SkillError(insert_failed.error or "IK_FAILURE", "Receiver was blocked during the straight insertion")
+                err.evidence = {**self._motion_evidence(insert_failed, object=obj, phase='handover_insertion'),
+                                'receiver_standoff': receiver_standoff, 'receiver_search': receiver_search}
+                if fail_or_next(err, 'receiver_insertion', retract_receiver_to=pregrasp):
+                    continue
+            displacement = float(np.linalg.norm(self.env.object_pose(obj)[0] - cube))
+            if displacement > .006:
+                err = SkillError("HANDOVER_APPROACH_COLLISION", f"Receiver displaced the held cube by {displacement * 1000:.1f} mm")
+                err.evidence = {'displacement_m': displacement, 'tolerance_m': .006, 'phase': 'handover_insertion',
+                                'receiver_standoff': receiver_standoff, 'receiver_search': receiver_search}
+                if fail_or_next(err, 'receiver_approach_collision', retract_receiver_to=pregrasp):
+                    continue
+            self.controller.wait_gripper(receiver, True, .65)
+            receiving_contacts = sorted(self._contact_fingers(obj, receiver))
+            # Adaptive pinch recovery for irregular contact geometry:
+            # If the initial pinch touches only one finger pad (or misses slightly due to angle/offset),
+            # do not rigidly abort. Perform local adaptive micro-adjustments in depth before giving up.
+            if not self._pinch_established(obj, receiver):
+                for retry in range(3):
+                    self.controller.wait_gripper(receiver, False, .35)
+                    self.env.step(max(1, round(50 / self.controller.motion_speed)))
+                    cube_now, _ = self.env.object_pose(obj)
+                    site_now = (cube_now + receiving_rotation @ np.array([0., 0., bias])
+                                - receiving_rotation @ FINGERTIP_MIDPOINT[receiver])
+                    adjustment = receiving_rotation @ np.array([0., 0., 0.003 * (retry + 1)])
+                    self.controller.move_to_site(receiver, site_now + adjustment, receiving_rotation,
+                                                 on_sample=lambda: self._require_hold(arm, obj))
+                    self.controller.wait_gripper(receiver, True, .65)
+                    receiving_contacts = sorted(self._contact_fingers(obj, receiver))
+                    if self._pinch_established(obj, receiver):
+                        break
+            if not self._pinch_established(obj, receiver):
+                err = SkillError("HANDOVER_NO_RECEIVER_PINCH", f"No two-finger pinch by {receiver}: {receiving_contacts}")
+                err.evidence = {'receiving_contacts': receiving_contacts, 'phase': 'handover_pinch',
+                                'receiver_standoff': receiver_standoff, 'receiver_search': receiver_search}
+                if fail_or_next(err, 'receiver_pinch', retract_receiver_to=pregrasp):
+                    continue
+
+            tried_candidates.append({'name': cand_name, 'receiver_bias': bias, 'stage': 'succeeded'})
+            donor_contacts = sorted(self._contact_fingers(obj, arm))
+            self.controller.wait_gripper(arm, False, .4)
+            donor_ee, donor_rotation = self.env.ee_pose(arm)
+            result = self.controller.move_to_site(arm, donor_ee + donor_rotation[:, 2] * .08, donor_rotation)
+            if not result.success:
+                err = SkillError(result.error or "MOTION_BLOCKED", "Donor failed to withdraw after releasing")
+                err.evidence = {**self._motion_evidence(result, object=obj, phase='handover_withdraw'),
+                                'meeting': geometry.meeting, 'tried_candidates': tried_candidates,
+                                'receiver_search': receiver_search, 'receiver_standoff': receiver_standoff}
+                raise err
+            if self.env.object_contacts(obj, arm):
+                err = SkillError("HANDOVER_DONOR_CONTACT", "Donor still touches the transferred cube")
+                err.evidence = {'meeting': geometry.meeting, 'tried_candidates': tried_candidates,
+                                'receiver_search': receiver_search, 'receiver_standoff': receiver_standoff}
+                raise err
+            self._require_hold(receiver, obj)
+            before = self.env.object_pose(obj)[0].copy()
+            self._carry_to(receiver, obj, before + [0., 0., VERIFICATION_LIFT])
+            after = self.env.object_pose(obj)[0]
+            rose = float(after[2] - before[2])
+            if rose < VERIFICATION_LIFT * VERIFICATION_FOLLOW_RATIO:
+                err = SkillError("HANDOVER_LOST", "Cube did not follow the receiver after donor released")
+                err.evidence = {'object_rose': rose, 'meeting': geometry.meeting, 'tried_candidates': tried_candidates,
+                                'receiver_search': receiver_search, 'receiver_standoff': receiver_standoff}
+                raise err
+            return {
+                "object": obj, "giver": arm, "receiver": receiver,
                 "meeting": geometry.meeting,
+                "tried_candidates": tried_candidates,
+                "receiver_search": receiver_search,
+                "receiver_standoff": receiver_standoff,
+                "bias_candidates": bias_candidates,
+                "prescreened_candidates": prescreen_log,
                 "giver_contacts_before_release": donor_contacts, "receiver_pinch_contacts": receiving_contacts,
                 "giver_released": True, "receiver_contacts_after_lift": sorted(self._contact_fingers(obj, receiver)),
                 "object_rose": rose, "approach_displacement": displacement,
                 "kinematic_residual": geometry.residual, "receiver_grasp_bias": bias,
-                "grasp_mode": self.env.grasp_mode}
+                "grasp_mode": self.env.grasp_mode,
+            }
+        raise last_error or SkillError("HANDOVER_UNREACHABLE", "No handover candidate succeeded")
 
     def release_object(self, arm: str, obj: str) -> dict:
         started = time.perf_counter()
@@ -1735,6 +1902,31 @@ class SkillRunner:
                 # while the site read as arrived. So the traversed segment is screened and the arrival checked
                 # against the plan, and the two failures are labelled apart.
                 arrived = self.env.arm_qpos(arm)
+                joint_error = float(np.max(np.abs(np.asarray(arrived) - np.asarray(joints))))
+                if joint_error > .020 and callable(getattr(self.env, 'step', None)):
+                    # `move_to_site` settles on Cartesian EE tolerances (`<= 4 mm`, `<= 0.06 rad`),
+                    # which can return while a wrist-roll joint is still settling above 0.025 rad.
+                    timestep = float(getattr(self.env, 'timestep', 0.001) or 0.001)
+                    quantum = max(1, int(round(0.02 / timestep)))
+                    max_settle_steps = max(quantum, int(round(0.60 / timestep)))
+                    elapsed = 0
+                    stagnant = 0
+                    best_error = joint_error
+                    while joint_error > .020 and elapsed < max_settle_steps:
+                        if self.controller.stop_requested():
+                            raise SkillError('STOPPED', 'Stopped while settling empty arm home posture')
+                        self.env.step(quantum)
+                        elapsed += quantum
+                        guard()
+                        arrived = self.env.arm_qpos(arm)
+                        joint_error = float(np.max(np.abs(np.asarray(arrived) - np.asarray(joints))))
+                        if joint_error < best_error - 1e-4:
+                            best_error = joint_error
+                            stagnant = 0
+                        else:
+                            stagnant += 1
+                            if stagnant >= 3:
+                                break
                 objects_now = {o: self.env.object_pose(o) for o in self.env.frame().objects}
                 detail = getattr(kin, 'path_clearance_detail', None)
                 travelled = detail([previous, arrived], objects_now, ceiling=.05) if detail else None
@@ -1747,7 +1939,6 @@ class SkillRunner:
                 actual_position, actual_attitude, _, _ = kin.evaluate(arrived)
                 deviation = float(np.linalg.norm(actual_position - position))
                 rotation_error = float(np.linalg.norm(orientation_error(actual_attitude, attitude)))
-                joint_error = float(np.max(np.abs(np.asarray(arrived) - np.asarray(joints))))
                 if deviation > PARK_ARRIVAL_TOLERANCE_M or rotation_error > PARK_ARRIVAL_TOLERANCE_RAD:
                     error = SkillError('HOME_SHORT_STOP',
                                        f'Parking stopped {deviation*1000:.1f} mm short of the planned waypoint')
@@ -1764,9 +1955,14 @@ class SkillRunner:
                 motion_accuracy.record(arm, deviation, source='park_arrival')
                 previous = arrived
                 guard()
-            joint_error = float(np.max(abs(self.env.arm_qpos(arm)-route[-1])))
+            arrived_final = self.env.arm_qpos(arm)
+            joint_error = float(np.max(abs(arrived_final-route[-1])))
             if joint_error > .025:
-                raise SkillError('HOME_POSTURE_NOT_REACHED', f'Home joint residual {joint_error:.4f} rad')
+                error = SkillError('HOME_POSTURE_NOT_REACHED', f'Home joint residual {joint_error:.4f} rad')
+                error.evidence = {**planning, 'joint_error_rad': joint_error,
+                                  'planned_joints': np.asarray(route[-1]).tolist(),
+                                  'arrived_joints': np.asarray(arrived_final).tolist()}
+                raise error
             target = self.env.arm_kinematics(arm).evaluate(route[-1])[0]
             return {'target': target.tolist(), **planning, 'maximum_joint_error_rad':joint_error,
                     'stationary_object_displacements_m': {obj: float(np.linalg.norm(self.env.object_pose(obj)[0]-position)) for obj,position in stationary.items()}}
@@ -1836,7 +2032,13 @@ class SkillRunner:
                     float(step.get("distance_cm") or 0.0),
                 )
             elif skill == "handover_object":
-                result = self.handover_object(arm, step["object"], step.get("receiver") or "")
+                exclude = tuple(step.get("exclude_meetings") or ())
+                result = self.handover_object(
+                    arm,
+                    step["object"],
+                    step.get("receiver") or "",
+                    **({"exclude_meetings": exclude} if exclude else {}),
+                )
             elif skill == "throw_object":
                 result = self.throw_object(arm, step["object"], float(step.get("height_cm") or 3.),
                                            stroke_cm=step.get("stroke_cm"),
@@ -1845,7 +2047,11 @@ class SkillRunner:
                                            flight_time_s=step.get("flight_time_s"),
                                            back_off_cm=step.get("back_off_cm"))
             elif skill == "pour_liquid":
-                result = self.pour_liquid(arm, step["object"], step.get("target") or "wine_glass", float(step.get("volume_ml") or 20.))
+                vol = step.get("volume_ml")
+                if vol is None:
+                    from backend.app.body.fluid import recommended_pour_volume_ml
+                    vol, _ = recommended_pour_volume_ml({"fluid": self.env.fluid_state()})
+                result = self.pour_liquid(arm, step["object"], step.get("target") or "wine_glass", float(vol))
             elif skill == "navigate_to":
                 result = self.navigate_to(step["target_xy"], step.get("target_yaw"),
                                           exclude_object=step.get("object"))

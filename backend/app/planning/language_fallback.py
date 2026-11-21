@@ -21,7 +21,7 @@ VERBS = re.compile(
     r"|(?P<approach>近づ(?:いて|けて|く)|アプローチ|\bapproach\b)"
     r"|(?P<open>開(?:いて|けて|く|け)|\bopen\b)"
     r"|(?P<close>閉(?:じて|めて|じる|める)|\bclose\b)"
-    r"|(?P<home>初期姿勢|ホーム|\bhome\b)"
+    r"|(?P<home>(?:(?:初期姿勢|初期位置|ホーム|元の?姿勢)(?:に|へ)?\s*)(?:戻(?:って|して|す|る)|帰(?:って|る))?|(?:(?:両|[左右]の?)(?:手|腕|アーム)|(?:手|腕|アーム))を(?:元の?(?:位置|姿勢)|初期(?:姿勢|位置)|ホーム)?(?:に|へ)?戻(?:って|して|す|る)|\b(?:return|go|move(?:\s+(?:the\s+|both\s+|left\s+|right\s+)?arms?)?)\s+home\b|\bhome\b)"
     r"|(?P<move>動か(?:して|す)|移動(?:して|する)?|\bmove\b)", re.I,
 )
 ARMS = {"left": r"左(?:手|腕|アーム|ハンド)?|\bleft(?:\s+(?:hand|arm))?\b", "right": r"右(?:手|腕|アーム|ハンド)?|\bright(?:\s+(?:hand|arm))?\b"}
@@ -145,9 +145,15 @@ def parse_fallback(instruction: str, state: dict) -> TaskProgram:
         r"(?:(?:元の(?:場所|ところ)|元)[にへ])?戻して(?:おいて|ね)?[。.!！\s]*)?", text)
     if noun_pour:
         amount = noun_pour.group("before") or noun_pour.group("after")
+        if amount:
+            vol, assumptions = float(amount), []
+        else:
+            from backend.app.body.fluid import recommended_pour_volume_ml
+            vol, reason = recommended_pour_volume_ml(state, text)
+            assumptions = [reason]
         return TaskProgram(actions=[TaskAction(op="pour", object="wine_bottle", target="wine_glass",
-                                               volume_ml=float(amount) if amount else 20.)],
-                           assumptions=[] if amount else ["Unspecified small pour means 20 mL"])
+                                               volume_ml=vol)],
+                           assumptions=assumptions)
     # A colour or ID by itself is a useful informal pick request; prose without a verb isn't.
     if re.fullmatch(r"(?:red|blue)(?:[ _-]*cube)?|[赤青](?:い|の)?(?:キューブ|ブロック|箱)?", text):
         return TaskProgram(actions=[TaskAction(op="pick", object=named_objects(text, state)[0])])
@@ -262,7 +268,7 @@ def parse_fallback(instruction: str, state: dict) -> TaskProgram:
             action.object = obj or ("wine_bottle" if "wine_bottle" in {o["id"] for o in state["objects"]} else None)
             action.target = "wine_glass"
             match = re.search(r"(\d+(?:\.\d+)?)\s*(?:ml|ミリリットル)", segment, re.I)
-            action.volume_ml = float(match.group(1)) if match else 20.
+            action.volume_ml = float(match.group(1)) if match else None
         actions.append(action)
         if names:
             last_object = names[0]

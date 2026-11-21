@@ -39,7 +39,9 @@ def verify_place_goal(
     settling_displacement = float(np.linalg.norm(position - before))
     stable = bool(speed < 0.02 and settling_displacement < .002)
     released = not env.object_contacts(object_id)
-    success = error <= tolerance and vertical_error <= 0.05 and stable and released
+    from backend.app.skills.placement_geometry import measure
+    geometry = measure(env, object_id, target_id, point_tolerance=tolerance)
+    success = geometry['contained'] is True and vertical_error <= 0.05 and stable and released
     return {
         "success": bool(success),
         "object_id": object_id,
@@ -49,7 +51,8 @@ def verify_place_goal(
         "horizontal_position_error": error,
         "vertical_position_error": vertical_error,
         "object_linear_speed": speed,
-        "tolerance": tolerance,
+        "tolerance": tolerance if geometry.get('region', {}).get('kind') == 'point' else None,
+        "placement_geometry": geometry,
         "stable": stable,
         "settling_displacement": settling_displacement,
         "released": bool(released),

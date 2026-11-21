@@ -114,10 +114,12 @@ def canonical_postures(env, arm: str) -> list[np.ndarray]:
 #: answer cannot change while the layout is the same, so it is remembered. Posture is *not* in the key: that
 #: is the point of asking it this way.
 _FEASIBLE_CACHE: dict[tuple, dict] = {}
+_ZONE_REACHABILITY_CACHE: dict[tuple, tuple] = {}
 
 
 def clear_feasibility_cache() -> None:
     _FEASIBLE_CACHE.clear()
+    _ZONE_REACHABILITY_CACHE.clear()
 
 
 def approach_feasible(env, controller, arm: str, obj: str, *, max_postures: int | None = None,
@@ -155,10 +157,12 @@ def approach_feasible(env, controller, arm: str, obj: str, *, max_postures: int 
         if max_frames is not None:
             frames = frames[:max(1, max_frames)]
         attempts = []
+        shared_ik_cache = {}
         for index, posture in enumerate(postures):
             route, planning = plan_cube_approach(env, controller, arm, obj, frames[0]['pinch'],
                                                 frames[0]['standoff'], APPROACH_OVERFLY, STAGING_ALTITUDE,
-                                                frames=frames, start_override=posture)
+                                                frames=frames, start_override=posture,
+                                                refine_clearance=False, ik_cache=shared_ik_cache)
             attempts.append({'posture': index,
                              'feasible': route is not None,
                              'reason': planning.get('error'),
@@ -193,15 +197,40 @@ def zone_reachability(env, controller, *, arms=('left', 'right')) -> dict:
     - the zone could not be reached by the arm holding the cube from any posture. Nothing in the reset checked
     that, so the layout was handed to a task it could not satisfy.
     """
+    from copy import deepcopy
+    import weakref
+
     found = {}
     try:
         zones = list((getattr(env.frame(), 'zones', {}) or {}))
     except Exception:
         return found
+    zone_centres = {}
     for zone in zones:
         try:
-            centre = np.asarray(env.zone_position(zone), float)
+            zone_centres[zone] = np.asarray(env.zone_position(zone), float)
         except Exception:
+            continue
+    cache_key = None
+    env_ref = ctrl_ref = None
+    try:
+        env_ref = weakref.ref(env)
+        ctrl_ref = weakref.ref(controller)
+        cache_key = (
+            id(env),
+            id(controller),
+            tuple(arms),
+            tuple((zone, tuple(np.round(zone_centres[zone], 4))) for zone in zones if zone in zone_centres),
+        )
+    except TypeError:
+        cache_key = None
+    if cache_key is not None and cache_key in _ZONE_REACHABILITY_CACHE:
+        cached_env, cached_ctrl, cached_found = _ZONE_REACHABILITY_CACHE[cache_key]
+        if cached_env() is env and cached_ctrl() is controller:
+            return deepcopy(cached_found)
+    for zone in zones:
+        centre = zone_centres.get(zone)
+        if centre is None:
             continue
         for arm in arms:
             postures = canonical_postures(env, arm)
@@ -221,6 +250,10 @@ def zone_reachability(env, controller, *, arms=('left', 'right')) -> dict:
             found.setdefault(zone, {})[arm] = {
                 'reachable': None if not asked else bool(best is not None and best <= .012),
                 'best_residual_m': best, 'asked': asked}
+    if cache_key is not None and env_ref is not None and ctrl_ref is not None:
+        if len(_ZONE_REACHABILITY_CACHE) > 64:
+            _ZONE_REACHABILITY_CACHE.clear()
+        _ZONE_REACHABILITY_CACHE[cache_key] = (env_ref, ctrl_ref, deepcopy(found))
     return found
 
 

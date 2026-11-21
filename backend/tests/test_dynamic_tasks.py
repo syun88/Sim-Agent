@@ -78,6 +78,64 @@ def test_model_default_bottle_hand_is_grounded_and_success_claim_is_discarded(mo
     assert plan.steps[-1].arm == "left" and plan.steps[-1].volume_ml == 10. and not plan.assumptions
 
 
+def test_unspecified_pour_uses_glass_comfortable_capacity_and_accepts_llm_choice(monkeypatch):
+    from backend.app.simulation.genesis_backend.wine import glass_capacity_metrics
+    for key in ("AI_AND_API_KEY", "AI_AND_BASE_URL", "AI_AND_MODEL", "OPENARM_LOCAL_PLANNER"):
+        monkeypatch.delenv(key, raising=False)
+    planner = AgentPlanner()
+
+    def make_state(bottle_ml: float, glass_ml: float = 0.0) -> dict:
+        return {
+            "objects": [
+                {"id": "wine_bottle", "type": "bottle", "position": [.44, .29, 1.091]},
+                {"id": "wine_glass", "type": "glass", "position": [.55, .05, 1.006], "graspable": False},
+            ],
+            "targets": [{"id": "wine_glass"}],
+            "fluid": {"bottle_ml": bottle_ml, "glass_ml": glass_ml, **glass_capacity_metrics(glass_ml, bottle_ml)},
+        }
+
+    # 1) Fresh wine scene (~42.26 mL bottle, 73.08 mL comfortable cap) -> bottle-bounded 37.0 mL (not fixed 20 mL)
+    fresh = planner.plan("ワインをグラスに注いで", make_state(42.26, 0.0))
+    assert fresh.steps[-1].volume_ml == pytest.approx(37.0)
+
+    # 2) Plentiful bottle (100 mL) -> glass comfortable upper limit (~73.0 mL)
+    plenty = planner.plan("ワインをグラスに注いで", make_state(100.0, 0.0))
+    assert 70.0 <= plenty.steps[-1].volume_ml <= 75.0
+
+    # 3) Partially filled glass (40 mL already in glass) -> remaining comfortable headroom (~33.0 mL)
+    partial = planner.plan("ワインをグラスに注いで", make_state(100.0, 40.0))
+    assert 30.0 <= partial.steps[-1].volume_ml <= 35.0
+
+    # 4) Explicit "少し" request chooses smaller taste below comfortable cap
+    little = planner.plan("赤ワインをグラスに少しお願い", make_state(100.0, 0.0))
+    assert 15.0 <= little.steps[-1].volume_ml < 30.0
+
+    # 5) Explicit >35 mL pour (previously blocked by le=35) now succeeds when feasible
+    explicit_55 = planner.plan("ワインをグラスに55ml注いで", make_state(80.0, 0.0))
+    assert explicit_55.steps[-1].volume_ml == pytest.approx(55.0)
+
+    # 6) Explicit request beyond rim capacity (~132 mL) still fails closed
+    with pytest.raises(PlannerProviderError):
+        planner.plan("ワインをグラスに135ml注いで", make_state(200.0, 0.0))
+
+    # 7) When LLM chooses a valid spill-free pour volume (55 mL) on an instruction with omitted mL,
+    #    signature check accepts the LLM's decision rather than enforcing fallback's computed volume.
+    planner.enabled = planner.local_enabled = True
+    monkeypatch.setattr(planner, "_ai_plan", lambda *_: {
+        "payload": {
+            "actions": [
+                {"op": "pour", "object": "wine_bottle", "target": "wine_glass", "volume_ml": 55.0},
+                {"op": "home"},
+            ],
+            "assumptions": ["グラス快適容量73mL・ボトル余裕から55mLを選択"],
+        },
+        "raw": "llm volume choice",
+    })
+    llm_plan = planner.plan("Pour wine into the glass and then return home", make_state(100.0, 0.0))
+    pour_steps = [s for s in llm_plan.steps if s.skill == "pour_liquid"]
+    assert len(pour_steps) == 1 and pour_steps[0].volume_ml == pytest.approx(55.0)
+
+
 def test_liquid_volume_uses_the_engine_reference_volume_instead_of_spacing_cubed():
     world = object.__new__(WineWorld)
     reference_volume = .8 * .0045 ** 3
@@ -167,6 +225,86 @@ def test_surface_worker_exits_cleanly_when_the_viewer_disconnected(monkeypatch):
     monkeypatch.setattr(fluid_surface, "reconstruct_surface", lambda *_: ([], [], []))
     fluid_surface._reconstruct_job(consumer, 1, np.empty((0, 3)), .00125)
     assert consumer.closed
+
+
+def test_liquid_surface_renderer_reuses_node_and_cleans_up(monkeypatch):
+    import sys
+    import types
+    import torch
+    from genesis.utils import mesh as mesh_utils
+    from genesis.ext import pyrender
+    from backend.app.simulation.genesis_backend import fluid_surface
+
+    recon_calls = []
+    def fake_recon(points, radius):
+        recon_calls.append(len(points))
+        verts = np.array([[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]], dtype=np.float32)
+        faces = np.array([[0, 1, 2]], dtype=np.int32)
+        norms = np.array([[0., 0., 1.], [0., 0., 1.], [0., 0., 1.]], dtype=np.float32)
+        return verts, faces, norms
+
+    monkeypatch.setattr(fluid_surface, "reconstruct_surface", fake_recon)
+    monkeypatch.setattr(mesh_utils, "surface_uvs_to_trimesh_visual", lambda surface, n_verts: None)
+    monkeypatch.setattr(pyrender.Mesh, "from_trimesh", staticmethod(lambda mesh, smooth=True, envs=0: ("mesh", len(mesh.vertices))))
+
+    class _Field:
+        def __init__(self, array):
+            self.array = array
+        def to_numpy(self):
+            return self.array
+
+    pts_arr = np.zeros((4, 1, 3), dtype=np.float32)
+    act_arr = np.ones((4, 1), dtype=np.int32)
+    add_calls = []
+    remove_calls = []
+    original_update = lambda: None
+
+    class DummyContext:
+        rendered_envs_idx = [0]
+        def add_node(self, obj):
+            node = ("node", len(add_calls), obj)
+            add_calls.append(node)
+            return node
+        def remove_node(self, node):
+            remove_calls.append(node)
+        def create_node_seg(self, idx, node):
+            pass
+        def remove_node_seg(self, node):
+            pass
+
+    ctx = DummyContext()
+    ctx.update_sph = original_update
+    scene = SimpleNamespace(
+        visualizer=SimpleNamespace(context=ctx),
+        sph_solver=SimpleNamespace(
+            entities=[object()],
+            particle_radius=0.00175,
+            particles_render=SimpleNamespace(pos=_Field(pts_arr), active=_Field(act_arr)),
+        ),
+    )
+    liquid = SimpleNamespace(particle_start=0, particle_end=4, idx=7, surface=object())
+    renderer = fluid_surface.LiquidSurfaceRenderer(scene, liquid, asynchronous=True)
+    try:
+        # Initial update synchronously produces the first mesh node
+        renderer.update()
+        assert len(recon_calls) == 1
+        assert len(add_calls) == 1
+        # Repeated updates with sub-threshold jitter (< 0.15 mm) must NOT rebuild or swap the node
+        pts_arr[0, 0, 0] = 5e-5
+        renderer._last_start_time = 0.0
+        renderer.update()
+        renderer.update()
+        assert len(recon_calls) == 1
+        assert len(add_calls) == 1
+        assert len(remove_calls) == 0
+        # Reset clears the node and resets state
+        renderer.reset()
+        assert len(remove_calls) == 1
+        assert renderer._node is None
+    finally:
+        renderer.close()
+    assert ctx.update_sph is original_update
+    assert not renderer._worker.is_alive()
 
 
 @pytest.mark.parametrize("name,fixed,count,mass", [("wine_bottle", False, 3, .12),

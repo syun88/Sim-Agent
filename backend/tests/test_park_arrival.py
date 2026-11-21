@@ -64,3 +64,37 @@ def test_a_sweep_that_passes_through_geometry_is_reported_before_any_displacemen
     assert result['success'] is False
     assert result['error'] == 'PARK_PATH_UNCLEAR'
     assert result['evidence']['traversed']['gap_m'] < 0
+
+
+def test_settling_wrist_roll_converges_without_false_home_failure():
+    """Joint 7 can still be settling at 0.026 rad when Cartesian EE checks pass; bounded step() settles it."""
+    q = np.array([0., 0., 0., 0., 0., 0., 0.026])
+    steps = []
+    skills = _skills(arrived_at=q)
+    skills.env.arm_qpos = lambda side: q.copy()
+    skills.env.timestep = 0.001
+
+    def step(n):
+        steps.append(n)
+        q[-1] = max(0.0, q[-1] - 0.004)
+
+    skills.env.step = step
+    result = skills.park_empty_arm('left')
+    assert result['success'] is True, result
+    assert result['maximum_joint_error_rad'] <= 0.020
+    assert len(steps) >= 2
+
+
+def test_stalled_joint_reports_home_posture_not_reached_with_evidence():
+    q = np.array([0., 0., 0., 0., 0., 0., 0.030])
+    steps = []
+    skills = _skills(arrived_at=q)
+    skills.env.arm_qpos = lambda side: q.copy()
+    skills.env.timestep = 0.001
+    skills.env.step = lambda n: steps.append(n)
+    result = skills.park_empty_arm('left')
+    assert result['success'] is False
+    assert result['error'] == 'HOME_POSTURE_NOT_REACHED'
+    assert result['evidence']['joint_error_rad'] == 0.030
+    assert len(steps) == 3
+

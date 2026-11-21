@@ -29,10 +29,46 @@ def _runner(accept):
     env.frame = lambda: type('F', (), {'objects': {'red_cube': SUPPORT.copy()},
                                        'zones': {'blue_zone': np.array([0.45, 0.0, 1.0])}})()
     env.arm_limits = lambda arm: np.array([[-3., 3.]] * 7)
+    from backend.app.skills.placement_geometry import box_footprint
+    env.object_footprint = lambda name: box_footprint(env.object_bounds(name))
+    env.placement_region = lambda name: {'kind': 'rectangle',
+        'centre': np.mean(env.object_bounds(name), axis=0).tolist(), 'bounds': env.object_bounds(name).tolist()}
     skills = SkillRunner.__new__(SkillRunner)
     skills.env = env
     skills.controller = type('C', (), {'solve_ik': staticmethod(solve), 'target_rotations': {}})()
     return skills
+
+
+@pytest.mark.parametrize('target', ['blue_zone', 'green_zone'])
+def test_site_parent_link_does_not_hide_zone_extent(target):
+    """Zone parents are indexed links but have no collision geometry (seed 22: centre only)."""
+    from backend.app.simulation.genesis_backend.environment import GenesisOpenArmV2Environment, _OfficialModelMetadata
+    from backend.app.simulation.openarm_v2.scene import resolved_scene_xml, zone_site_radius
+
+    metadata = _OfficialModelMetadata(resolved_scene_xml())
+    env = GenesisOpenArmV2Environment.__new__(GenesisOpenArmV2Environment)
+    env._meta = metadata
+    # Use the real site-parent index, including the geometry-less zone bodies, as _index does.
+    parents = env._site_parents()
+    assert target in parents
+    def no_collision_bounds():
+        # Genesis RigidLink.get_AABB raises for a link without collision geometries.
+        raise RuntimeError('Link has no collision geometries.')
+
+    env._links = {parent: SimpleNamespace(get_AABB=no_collision_bounds) for parent in parents}
+    centre = np.array([.48, .18 if target == 'blue_zone' else -.20, 1.008])
+    env.zone_position = lambda name: centre.copy()
+    radius = zone_site_radius(target)
+    skills = _runner(lambda distance: False)
+    skills.env.object_bounds = lambda name: HELD.copy() if name == 'red_cube' else env.object_bounds(name)
+    skills.env.placement_region = lambda name: {'kind': 'circle', 'centre': centre.tolist(), 'radius_m': radius}
+    _desired, search = skills._search_destination('left', 'red_cube', target, centre + [0., 0., .062], 'in')
+    offsets = np.asarray([sample['offset'][:2] for sample in search['considered']])
+    assert np.any(np.linalg.norm(offsets, axis=1) > 0), 'the physical site area must reach the search'
+    assert search['chosen'] == 'unreachable', 'failed sampled IK is not physical placement success'
+    bounds = env.object_bounds(target)
+    assert bounds[:, :2] == pytest.approx(np.stack([centre[:2] - radius, centre[:2] + radius]))
+    assert env.placement_region(target) == {'kind': 'circle', 'centre': centre.tolist(), 'radius_m': radius}
 
 
 def test_the_requested_point_is_used_when_it_is_reachable():
@@ -58,6 +94,22 @@ def test_nothing_reachable_inside_the_region_is_reported_not_substituted():
     desired, search = skills._reachable_destination('red_cube', 'blue_zone', 'on', 'left')
     assert search['chosen'] == 'unreachable'
     assert np.allclose(desired, search['requested']), 'the request is not silently moved'
+
+
+def test_unknown_region_geometry_is_not_reported_as_no_alternative():
+    skills = _runner(lambda distance: False)
+
+    def missing_bounds(name):
+        if name == 'blue_zone':
+            raise RuntimeError('Link has no collision geometries.')
+        return HELD.copy()
+
+    skills.env.object_bounds = missing_bounds
+    _desired, search = skills._search_destination('left', 'red_cube', 'blue_zone', SUPPORT, 'in')
+    assert search['chosen'] == 'unreachable', 'preserve the execution refusal, not a physical impossibility claim'
+    assert search['reason'] == 'REGION_GEOMETRY_UNKNOWN'
+    assert 'Link has no collision geometries.' in search['region_unknown']
+    assert any(row['reason'] == 'REGION_GEOMETRY_UNKNOWN' for row in search['skipped'])
 
 
 def test_a_region_no_wider_than_the_object_offers_no_alternative():
@@ -122,9 +174,13 @@ def test_a_zone_placement_searches_inside_the_zone_instead_of_carrying_to_the_ce
         return SimpleNamespace(success=True, final_position=list(target))
 
     env = type('E', (), {})()
-    env.object_pose = lambda name: (SUPPORT.copy(), np.eye(3))
+    observed = {'position': SUPPORT.copy()}
+    env.object_pose = lambda name: (observed['position'].copy(), np.eye(3))
     zone_region = np.stack([zone - [0.05, 0.05, 0.], zone + [0.05, 0.05, 0.]])
-    env.object_bounds = lambda name: (HELD if name == 'red_cube' else zone_region).copy()
+    env.object_bounds = lambda name: (HELD - SUPPORT + observed['position'] if name == 'red_cube' else zone_region).copy()
+    from backend.app.skills.placement_geometry import box_footprint
+    env.object_footprint = lambda name: box_footprint(env.object_bounds(name))
+    env.placement_region = lambda name: {'kind': 'rectangle', 'centre': zone.tolist(), 'bounds': zone_region.tolist()}
     env.ee_pose = lambda arm: (np.array([0.40, 0.0, 1.15]), np.eye(3))
     env.zone_position = lambda name: zone.copy()
     env.frame = lambda: type('F', (), {'objects': {'red_cube': SUPPORT.copy()}, 'zones': {'blue_zone': zone}})()
@@ -135,9 +191,14 @@ def test_a_zone_placement_searches_inside_the_zone_instead_of_carrying_to_the_ce
                                        'move_to_site': staticmethod(move), 'motion_speed': 1.})()
     skills._require_hold = lambda *a, **k: None
     skills._align_for_placement = lambda *a, **k: None
-    skills._carry_to = lambda arm, obj, desired, **k: {'object': obj, 'position': np.asarray(desired).tolist(),
-                                                      'position_error': 0.0}
+    def carry(arm, obj, desired, **kwargs):
+        observed['position'] = np.asarray(desired).copy()
+        carried.append(observed['position'].copy())
+        return {'object': obj, 'position': observed['position'].tolist(), 'position_error': 0.0}
+
+    skills._carry_to = carry
     result = skills._move_to_zone('left', 'blue_zone')
+    assert result['placement_geometry']['contained'] is True
     search = result['destination_search']
     assert search['chosen'] == 'offset_inside_region'
     chosen = np.asarray(search['chosen_point'], float)
@@ -169,6 +230,22 @@ def test_a_destination_with_room_left_in_the_joints_is_commandable():
     _desired, search = skills._reachable_destination('red_cube', 'blue_zone', 'on', 'left')
     assert search['considered'][0]['joint_limit_margin_rad'] == pytest.approx(2.5)
     assert search['chosen'] == 'requested'
+
+
+def test_offset_carry_uses_the_solution_for_the_chosen_point():
+    """An enabled offset path must not carry using the rejected centre's joint configuration."""
+    skills = _runner(lambda distance: True)
+
+    def solve(arm, target, rotation, **kwargs):
+        point = np.asarray(target, float) + OFFSET
+        distance = float(np.linalg.norm(point[:2] - SUPPORT[:2]))
+        return np.full(7, distance), 0.001 if distance > .004 else .05, 0.
+
+    skills.controller.solve_ik = staticmethod(solve)
+    desired, search = skills._reachable_destination('red_cube', 'blue_zone', 'on', 'left')
+    assert search['chosen'] == 'offset_inside_region'
+    distance = np.linalg.norm(desired[:2] - SUPPORT[:2])
+    assert search['chosen_joints'] == pytest.approx(np.full(7, distance).tolist())
 
 
 def test_the_configuration_the_search_accepted_is_what_the_carry_starts_from():
@@ -220,6 +297,9 @@ def test_no_ik_solution_is_unreachable_not_unknown():
     _desired, search = skills._reachable_destination('red_cube', 'blue_zone', 'on', 'left')
     assert search['chosen'] != 'unmeasured', 'a solver that says "no" has answered the question'
     assert search['chosen'] in {'unreachable', 'offset_inside_region'}
+    for sample in search['considered']:
+        assert sample['blocked_by_joint_limit'] is False, 'no IK solution is not a measured joint-limit violation'
+        assert sample['blocked_reason'] == 'NO_IK_SOLUTION'
 
 
 def test_a_posture_that_would_reach_the_zone_is_offered_as_staging():

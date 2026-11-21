@@ -6,10 +6,11 @@ from backend.app.simulation.base import SimulationBackend
 from backend.app.planning.task_program import TABLE_TARGETS
 
 
-def physical_holds(env: SimulationBackend) -> dict[str, str | None]:
+def physical_holds(env: SimulationBackend, objects=None) -> dict[str, str | None]:
     """Contact-derived occupancy, never a planner's remembered ownership."""
     holds = {}
-    objects = env.frame().objects
+    if objects is None:
+        objects = env.frame().objects
     for side in ("left", "right"):
         pinched = []
         for obj in objects:
@@ -58,7 +59,7 @@ def build_world_state(env: SimulationBackend) -> dict:
         base_pose = [float(v) for v in env.base_pose()]
     except (AttributeError, TypeError, NotImplementedError):
         base_pose = None
-    holds = physical_holds(env)
+    holds = physical_holds(env, objects=frame.objects)
     contacts = env.contact_names()
     available = getattr(env,'available_arms',['left','right'])
     objects = []
@@ -82,9 +83,22 @@ def build_world_state(env: SimulationBackend) -> dict:
             **({'admitted_grasp_arm':admitted_arm} if admitted_arm else {}),
             **({"bounds": env.object_bounds(name).tolist()} if name.endswith("_cube") else {}),
         })
+    from backend.app.skills.placement_geometry import box_footprint, target_region
+    for item in objects:
+        if item['id'].endswith('_cube'):
+            try:
+                reader = getattr(env, 'object_footprint', None)
+                item['footprint'] = (reader(item['id']) if callable(reader)
+                                     else box_footprint(item['bounds'])).tolist()
+            except Exception as error:
+                item['footprint_unknown'] = f'{type(error).__name__}: {error}'
     targets = []
     for name, position in frame.zones.items():
-        targets.append({"id": name, "color": name.split("_")[0], "position": position})
+        try:
+            region = target_region(env, name)
+        except Exception as error:
+            region = {'kind': 'unknown', 'centre': position, 'unknown': f'{type(error).__name__}: {error}'}
+        targets.append({"id": name, "color": name.split("_")[0], "position": position, 'region': region})
     imported = getattr(env, "robot_id", "openarm_v2") != "openarm_v2"
     profile = getattr(env, "profile", None) or {}
     grippers = profile.get("grippers") or {}
@@ -111,7 +125,11 @@ def build_world_state(env: SimulationBackend) -> dict:
         for target in targets:
             target_pos = np.asarray(target["position"])
             horizontal = float(np.linalg.norm(obj_pos[:2] - target_pos[:2]))
-            if horizontal < 0.06 and abs(obj_pos[2] - target_pos[2]) < 0.06:
+            from backend.app.skills.placement_geometry import containment
+            region = target.get('region')
+            inside = (containment(region, obj_pos, obj.get('footprint'))['contained'] is True
+                      if region and region['kind'] != 'point' else horizontal < .06)
+            if inside and abs(obj_pos[2] - target_pos[2]) < 0.06:
                 relations.append({"subject": obj["id"], "relation": "inside", "object": target["id"], "distance": horizontal})
             elif horizontal < 0.20:
                 relations.append({"subject": obj["id"], "relation": "near", "object": target["id"], "distance": horizontal})

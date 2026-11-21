@@ -20,8 +20,10 @@ def plan_empty_arm_home(env, controller, arm):
     start_q = env.arm_qpos(arm)
     start, rotation = env.ee_pose(arm)
     home = env.home_arm_qpos(arm)
-    target, target_rotation, _, _ = kin.evaluate(home)
-    objects = {name: env.object_pose(name) for name in env.frame().objects}
+    target, target_rotation = (kin.evaluate_pose(home) if hasattr(kin, 'evaluate_pose')
+                               else kin.evaluate(home)[:2])
+    names = getattr(env, 'object_names', None)
+    objects = {name: env.object_pose(name) for name in (names if names is not None else env.frame().objects)}
     sizes = [float(np.max(env.object_bounds(name)[1]-env.object_bounds(name)[0]))
              for name in objects]
     clearance = max(.08, 2*max(sizes, default=.04))
@@ -29,6 +31,24 @@ def plan_empty_arm_home(env, controller, arm):
                                  max(start[2], target[2])+clearance, target[2]+clearance/2]))
     check = getattr(kin, 'empty_arm_path_is_clear', None)
     measure = getattr(kin, 'path_minimum_clearance', None)
+    detail_fn = getattr(kin, 'path_clearance_detail', None)
+    eval_pose = getattr(kin, 'evaluate_pose', None)
+    eval_into = getattr(kin, 'evaluate_into', None)
+    has_model = getattr(kin, '_model', None) is not None
+
+    def _pose_of(q):
+        if eval_pose is not None:
+            return eval_pose(q)
+        pos, rot, _, _ = kin.evaluate(q)
+        return pos, rot
+
+    limits = np.asarray(env.arm_limits(arm), float)
+    low, high = limits[:, 0], limits[:, 1]
+    n_dof = limits.shape[0]
+    jac_reg = 0.0002 * np.eye(n_dof)
+    jac_buf = np.empty((6, n_dof), dtype=float)
+    waypoint_cache: dict[tuple, np.ndarray | None] = {}
+
     # How much room the home posture needs is a property of this body: the clearance a target must have is
     # derived from how far the arm actually lands from where it was told to go (measured), not from a
     # constant. Measured 2026-11-09: a 30 mm margin lost to a ~35 mm positioning difference.
@@ -39,47 +59,83 @@ def plan_empty_arm_home(env, controller, arm):
                      or check([home, home], objects, minimum_object_clearance=home_clearance_required))
 
     def parked_postures():
-        """Where this arm could actually be left: the model home first, then the canonical set.
+        """Where this arm could actually be left: model_home first; park_above_home handles blocked cases.
 
-        Measured 2026-11-09/10: the task reported "could not return the empty arm home" because the only target
-        ever considered was the model home. Where the arm may rest is a question the body can answer - it is a
-        posture that is reachable (it is a joint configuration) and clear (the scene says so) - so it is chosen
-        the same way the staging point and the grasp attitude are chosen.
+        The twisted limit-derived postures in `canonical_postures()` (`140°` / `-130°` from home) are
+        reachability probes, not clean physical resting postures, so they are excluded here.
         """
-        options = [('model_home', np.asarray(home, float))]
-        try:
-            from backend.app.planning.capability_queries import canonical_postures
-            for index, posture in enumerate(canonical_postures(env, arm)):
-                if np.allclose(posture, home):
-                    continue
-                options.append((f'canonical_{index}', np.asarray(posture, float)))
-        except Exception:
-            pass
-        return options
+        return [('model_home', np.asarray(home, float))]
+
+    home_arr = np.asarray(home, float)
+    jac_reg = np.vstack([0.003 * np.eye(n_dof), 0.002 * np.eye(n_dof)])
+
+    def _lift_solve(prev_q, point):
+        x0 = np.clip(prev_q, low, high)
+        if eval_into is not None:
+            last_key = [None]
+            last_res = [None]
+            last_jac = [None]
+
+            def _eval_both(q):
+                q_key = q.tobytes()
+                if last_key[0] == q_key:
+                    return last_res[0], last_jac[0]
+                pos, _ = eval_into(q, jac_buf)
+                res = np.empty(3 + 2 * n_dof, dtype=float)
+                res[:3] = pos - point
+                res[3:3 + n_dof] = (q - prev_q) * .003
+                res[3 + n_dof:] = (q - home_arr) * .002
+                jac = np.empty((3 + 2 * n_dof, n_dof), dtype=float)
+                jac[:3] = jac_buf[:3]
+                jac[3:] = jac_reg
+                last_key[0] = q_key
+                last_res[0] = res
+                last_jac[0] = jac
+                return res, jac
+
+            lifted = least_squares(
+                lambda q: _eval_both(q)[0],
+                x0,
+                jac=lambda q: _eval_both(q)[1],
+                bounds=(low, high),
+                max_nfev=100,
+            )
+        else:
+            def residual(q):
+                return np.r_[_pose_of(q)[0] - point, (q - prev_q) * .003, (q - home_arr) * .002]
+            lifted = least_squares(residual, x0, bounds=(low, high), max_nfev=100)
+        if np.linalg.norm(_pose_of(lifted.x)[0] - point) <= .003:
+            return lifted.x
+        return None
 
     def build(poses, target_q=None):
         """Solve a joint route through these (position, attitude) poses, ending at `target_q`; None if IK cannot."""
         route = [start_q]
         for point, attitude in poses:
-            solved = None
-            if attitude is None:
-                # An empty arm may rotate while clearing vertically. Fixing its original wrist attitude can
-                # make a perfectly reachable lift impossible near the base of a redundant arm.
-                limits = env.arm_limits(arm)
-                def residual(q):
-                    return np.r_[kin.evaluate(q)[0]-point, (q-route[-1])*.0002]
-                lifted = least_squares(residual,np.clip(route[-1],*limits.T),bounds=limits.T,max_nfev=100)
-                if np.linalg.norm(kin.evaluate(lifted.x)[0]-point)<=.003:
-                    solved=lifted.x
-            for seed in () if attitude is None else (route[-1], home):
-                q, _, _ = controller.solve_ik(arm, point, attitude, q_init=seed)
-                if q is None:
-                    continue
-                actual, actual_rotation, _, _ = kin.evaluate(q)
-                if (np.linalg.norm(actual-point)<=.004
-                        and np.linalg.norm(orientation_error(actual_rotation,attitude))<=.04):
-                    solved = q
-                    break
+            prev_q = route[-1]
+            point_arr = np.asarray(point, float)
+            att_arr = None if attitude is None else np.asarray(attitude, float)
+            cache_key = (prev_q.tobytes(), point_arr.tobytes(), None if att_arr is None else att_arr.tobytes())
+            if cache_key in waypoint_cache:
+                solved = waypoint_cache[cache_key]
+            else:
+                solved = None
+                if att_arr is None:
+                    # An empty arm may rotate while clearing vertically. Fixing its original wrist attitude can
+                    # make a perfectly reachable lift impossible near the base of a redundant arm.
+                    solved = _lift_solve(prev_q, point_arr)
+                else:
+                    seeds = (prev_q,) if np.array_equal(prev_q, home) else (prev_q, home)
+                    for seed in seeds:
+                        q, _, _ = controller.solve_ik(arm, point_arr, att_arr, q_init=seed)
+                        if q is None:
+                            continue
+                        actual, actual_rotation = _pose_of(q)
+                        if (np.linalg.norm(actual - point_arr) <= .004
+                                and np.linalg.norm(orientation_error(actual_rotation, att_arr)) <= .04):
+                            solved = q
+                            break
+                waypoint_cache[cache_key] = solved
             if solved is None:
                 return None
             route.append(solved)
@@ -111,7 +167,7 @@ def plan_empty_arm_home(env, controller, arm):
     candidates = []
     targets = []
     for target_name, target_q in parked_postures():
-        target_pose, target_attitude, _, _ = kin.evaluate(target_q)
+        target_pose, target_attitude = _pose_of(target_q)
         clear = check is None or check([target_q, target_q], objects,
                                        minimum_object_clearance=home_clearance_required)
         targets.append({'target': target_name, 'clearance_ok': bool(clear), 'posture': target_q.tolist()})
@@ -161,6 +217,11 @@ def plan_empty_arm_home(env, controller, arm):
         # An unmeasured clearance must not outrank a measured one, and must not be read as zero either.
         return float('-inf') if value is None else float(value)
 
+    has_away = any('retreat_away_from_nearest' in cand_name for cand_name, _, _, _ in candidates)
+    has_park_above = any('park_above' in cand_name for cand_name, _, _, _ in candidates)
+    saw_away = False
+    saw_park_above = False
+
     rejected, considered = [], []
     best = None
     for name, poses, height, target_q in candidates:
@@ -179,8 +240,11 @@ def plan_empty_arm_home(env, controller, arm):
         # The whole-path minimum is dominated by the final home posture, which every candidate shares, so it
         # cannot tell a retreat from a straight lift. The segment that actually brushes the object just
         # released is the first one, so that is measured separately - and it is what gets ranked first.
-        detail = (getattr(kin, 'path_clearance_detail', None) or (lambda *a, **k: None))(route, objects, ceiling=.05)
-        clearance_all = (measure(route, objects, ceiling=.05) if measure is not None else None)
+        detail = detail_fn(route, objects, ceiling=.05) if detail_fn is not None else None
+        if has_model and isinstance(detail, dict) and 'gap_m' in detail:
+            clearance_all = detail['gap_m']
+        else:
+            clearance_all = (measure(route, objects, ceiling=.05) if measure is not None else None)
         clearance_first = (measure(route[:2], objects, ceiling=.05)
                            if measure is not None and len(route) >= 2 else None)
         considered.append({'route':name, 'height_m':height, 'clearance_m':clearance_all,
@@ -189,6 +253,14 @@ def plan_empty_arm_home(env, controller, arm):
         score = (clip_first(clearance_first), clip_first(clearance_all))
         if best is None or score > best[3]:
             best = (name, height, route, score, clearance_all, clearance_first)
+        if 'retreat_away_from_nearest' in name:
+            saw_away = True
+        if 'park_above' in name:
+            saw_park_above = True
+        if (has_model and best is not None and best[3] >= (.05, .05)
+                and (not has_away or saw_away)
+                and (not has_park_above or saw_park_above)):
+            break
     if best is None:
         return None, {'error':'HOME_PATH_UNAVAILABLE','rejected_routes':rejected,'considered':considered}
     name, height, route, _, clearance_all, clearance_first = best

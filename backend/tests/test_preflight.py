@@ -59,3 +59,53 @@ def test_preflight_sanitises_a_non_finite_measurement(monkeypatch):
     row = answer['questions'][0]
     assert row['pad_clearance_m'] is None
     json.dumps(answer, allow_nan=False)
+
+
+def test_zone_reachability_caches_by_layout_and_clears():
+    from backend.app.planning.capability_queries import clear_feasibility_cache, zone_reachability
+
+    class Env:
+        def __init__(self, z):
+            self.z = z
+
+        def frame(self):
+            return SimpleNamespace(zones={'blue_zone': self.z})
+
+        def zone_position(self, name):
+            return np.array([0.45, 0.15, self.z], float)
+
+        def home_arm_qpos(self, arm):
+            return np.zeros(7)
+
+        def arm_limits(self, arm):
+            return np.array([[-3., 3.]] * 7)
+
+    class Controller:
+        def __init__(self):
+            self.calls = 0
+
+        def solve_ik(self, arm, target, rotation, **kwargs):
+            self.calls += 1
+            return np.zeros(7), 0.002, 0.0
+
+    clear_feasibility_cache()
+    env = Env(1.0)
+    ctrl = Controller()
+    first = zone_reachability(env, ctrl)
+    first_calls = ctrl.calls
+    assert first_calls > 0
+    second = zone_reachability(env, ctrl)
+    assert ctrl.calls == first_calls, 'repeated query on same layout must hit cache'
+    assert second == first
+    second['blue_zone']['left']['reachable'] = False
+    assert zone_reachability(env, ctrl)['blue_zone']['left']['reachable'] is True
+
+    env.z = 1.2
+    zone_reachability(env, ctrl)
+    assert ctrl.calls > first_calls, 'zone position change must miss cache'
+
+    clear_feasibility_cache()
+    calls_before_clear = ctrl.calls
+    zone_reachability(env, ctrl)
+    assert ctrl.calls > calls_before_clear, 'clear_feasibility_cache must reset zone cache'
+

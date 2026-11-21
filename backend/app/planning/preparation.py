@@ -41,8 +41,16 @@ def projected_buffer_objects(state, actions, targets):
     return objects
 
 
-def compile_prepared_program(program: TaskProgram, state: dict):
+def compile_prepared_program(
+    program: TaskProgram,
+    state: dict,
+    *,
+    acquire_arms: dict[int, str] | None = None,
+    handover_grasp_offset_x: float = -.015,
+    exclude_meetings: tuple[str, ...] | list[str] = (),
+):
     candidate = program.model_copy(deep=True)
+    current_acquire = dict(acquire_arms or {})
     evidence = []
     if program.goals:
         subjects={g.object for g in program.goals}
@@ -63,7 +71,13 @@ def compile_prepared_program(program: TaskProgram, state: dict):
                 'explanation':f'{goal.arm}は{blocker}を保持しているため、{target}へ置いてから要求された保持目標を達成します。'})
     for _ in range(5):
         try:
-            plan = compile_program(candidate, state)
+            plan = compile_program(
+                candidate,
+                state,
+                acquire_arms=current_acquire or None,
+                handover_grasp_offset_x=handover_grasp_offset_x,
+                exclude_meetings=exclude_meetings,
+            )
             plan.planning_evidence = {**(plan.planning_evidence or {}), 'requested_program':program.model_dump()}
             if evidence:
                 plan.planning_evidence = {**(plan.planning_evidence or {}), 'preparations':evidence}
@@ -96,6 +110,7 @@ def compile_prepared_program(program: TaskProgram, state: dict):
             candidate.actions[index] = TaskAction.model_validate(requirement['resolved_action'])
             candidate.actions[index:index] = [TaskAction(op='place',object=obj,arm=arm,target=target),
                                                TaskAction(op='home',arm=arm)]
+            current_acquire = {(k + 2 if k >= index else k): v for k, v in current_acquire.items()}
             for previous in evidence:
                 if previous['action_index']>=index:
                     previous['action_index'] += 2

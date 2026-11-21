@@ -194,3 +194,79 @@ def test_the_reachability_sentence_names_the_layout_fact():
     assert _reachability_sentence({'object': 'red_cube', 'verdict': 'NO_ARM_CAN_REACH', 'arms': {}}).strip()
     assert _reachability_sentence({'object': 'red_cube', 'verdict': 'AN_ARM_CAN_REACH',
                                    'reachable_arms': ['left'], 'arms': {}}) == ''
+
+
+def test_approach_pinch_prescreen_and_ik_cache_skip_redundant_ik_solves():
+    from backend.app.skills.approach import frame_at, plan_cube_approach
+
+    cube = np.array([0.45, 0.0, 1.09])
+    solve_calls = []
+
+    class PureKin:
+        def evaluate_pose(self, q):
+            q = np.asarray(q, float)
+            return np.array([0.30 + q[0], q[1], 1.20 + q[2]]), np.eye(3)
+
+        def evaluate(self, q):
+            pos, rot = self.evaluate_pose(q)
+            return pos, rot, None, None
+
+        def empty_arm_path_is_clear(self, *args, **kwargs):
+            return True
+
+        def path_minimum_clearance(self, *args, **kwargs):
+            return 0.03
+
+    def solve_ik(arm, target, rotation, q_init=None):
+        solve_calls.append((np.asarray(target, float).round(4).tolist(), None if q_init is None else np.asarray(q_init, float).round(4).tolist()))
+        target = np.asarray(target, float)
+        # Yaw 0 pinch is unreachable; yaw 90 is reachable
+        if np.allclose(rotation, frame_at('right', cube, .06, 0.)['rotation']):
+            return None, 0.08, 0.0
+        q = np.zeros(7)
+        q[:3] = target - np.array([0.30, 0.0, 1.20])
+        return q, 0.001, 0.0
+
+    # PureKin.evaluate_pose ignores rotation so override it cleanly using last solved rotation
+    last_rot = {'value': np.eye(3)}
+    orig_solve = solve_ik
+
+    def tracked_solve(arm, target, rotation, q_init=None):
+        last_rot['value'] = np.asarray(rotation, float).copy()
+        return orig_solve(arm, target, rotation, q_init=q_init)
+
+    class FrameKin(PureKin):
+        def evaluate_pose(self, q):
+            q = np.asarray(q, float)
+            return np.array([0.30 + q[0], q[1], 1.20 + q[2]]), last_rot['value'].copy()
+
+    env = SimpleNamespace(
+        arm_qpos=lambda arm: np.zeros(7),
+        home_arm_qpos=lambda arm: np.zeros(7),
+        ee_pose=lambda arm: (np.array([0.30, 0.0, 1.20]), np.eye(3)),
+        arm_kinematics=lambda arm: FrameKin(),
+        arm_velocity_limits=lambda arm: None,
+        object_pose=lambda name: (cube.copy(), np.eye(3)),
+        frame=lambda: SimpleNamespace(objects={'blue_cube': cube}),
+    )
+    controller = SimpleNamespace(solve_ik=tracked_solve)
+    frames = [frame_at('right', cube, .06, 0.), frame_at('right', cube, .06, 90.)]
+    shared_cache = {}
+    route, planning = plan_cube_approach(
+        env, controller, 'right', 'blue_cube', frames[0]['pinch'], frames[0]['standoff'],
+        .10, 1.24, frames=frames, refine_clearance=False, ik_cache=shared_cache,
+    )
+    assert route is not None
+    assert planning['grasp_yaw_deg'] == 90.0
+    assert planning['refinements'] == []
+    # Unreachable yaw=0 emits all 10 (rise x staged) IK_FAILURE rows despite pinch pre-screen
+    assert len([r for r in planning['rejected_routes'] if r['yaw_deg'] == 0.0]) == 10
+    first_pass_calls = len(solve_calls)
+    # Second call with identical postures/frames reuses shared_cache for pure_ik calls
+    route2, _ = plan_cube_approach(
+        env, controller, 'right', 'blue_cube', frames[0]['pinch'], frames[0]['standoff'],
+        .10, 1.24, frames=frames, refine_clearance=False, ik_cache=shared_cache,
+    )
+    assert route2 is not None
+    assert len(solve_calls) == first_pass_calls
+

@@ -97,3 +97,54 @@ def test_every_rejected_candidate_says_why():
     # requirement is that a reason is attached to each, never a silent drop.
     assert reasons and reasons <= {'COLLISION_PATH', 'IK_FAILURE'}
     assert evidence['considered'] == []
+
+
+def test_homing_analytical_lift_and_early_exit_keep_retreat_and_park_coverage():
+    env_base, ctrl_base, _ = _scene(CUBE_BESIDE)
+    route_base, ev_base = plan_empty_arm_home(env_base, ctrl_base, 'left')
+    assert route_base is not None
+
+    env_fast, ctrl_fast, _ = _scene(CUBE_BESIDE)
+    eval_calls = {'pose': 0, 'into': 0, 'full': 0}
+
+    class FastKin:
+        _model = object()
+
+        def evaluate(self, q):
+            eval_calls['full'] += 1
+            return self.evaluate_pose(q)[0], np.eye(3), None, None
+
+        def evaluate_pose(self, q):
+            eval_calls['pose'] += 1
+            q = np.asarray(q, float)
+            return np.array([0.40 + q[0] * 0.1, 0.0 + q[1] * 0.1, 1.00 + q[2] * 0.1]), np.eye(3)
+
+        def evaluate_into(self, q, jac_buf):
+            eval_calls['into'] += 1
+            jac_buf.fill(0.0)
+            jac_buf[0, 0] = 0.1
+            jac_buf[1, 1] = 0.1
+            jac_buf[2, 2] = 0.1
+            return self.evaluate_pose(q)
+
+        def empty_arm_path_is_clear(self, route, objects, **kwargs):
+            return True
+
+        def path_minimum_clearance(self, route, objects, **kwargs):
+            return 0.05
+
+        def path_clearance_detail(self, route, objects, **kwargs):
+            return {'gap_m': 0.05, 'geom': 'red_cube'}
+
+    env_fast.arm_kinematics = lambda arm: FastKin()
+    route_fast, ev_fast = plan_empty_arm_home(env_fast, ctrl_fast, 'left')
+    assert route_fast is not None
+    assert eval_calls['full'] == 0
+    assert eval_calls['into'] > 0
+    names = {item['route'] for item in ev_fast['considered']}
+    assert any('retreat_away_from_nearest' in name for name in names)
+    assert any('park_above' in name for name in names)
+    # Early exit stops after covering retreat_away_from_nearest and park_above at ceiling (0.05, 0.05)
+    assert len(ev_fast['considered']) < len(ev_base['considered'])
+    assert ev_fast['measured_clearance_m'] == pytest.approx(0.05)
+

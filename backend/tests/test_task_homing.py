@@ -274,3 +274,19 @@ def test_homing_cannot_report_success_after_moving_a_placed_object():
     executor.world_state=lambda:deepcopy(state)
     result=executor.home_empty_arms()
     assert not result['success'] and result['failure_category']=='HOMING_DISTURBED_SCENE'
+
+
+def test_legacy_homing_excludes_twisted_canonical_postures():
+    from backend.app.control.motion import OpenArmV2Controller
+    from backend.app.skills.homing import plan_empty_arm_home
+
+    env, _, _ = _stack_environment()
+    controller = OpenArmV2Controller(env, configure_motors=False)
+    route, evidence = plan_empty_arm_home(env, controller, 'left')
+    assert route is not None, evidence
+    assert all('canonical' not in item['target'] for item in evidence['park_targets_considered'])
+    assert evidence.get('park_target') is None
+    assert 'canonical' not in evidence['route']
+    # Nullspace regularization must keep lift posture close to home without wild > 90-deg excursions
+    assert float(np.max(np.abs(route[-1] - env.home_arm_qpos('left')))) < 1.5
+

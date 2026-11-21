@@ -106,8 +106,34 @@ def resolve_relative_pronouns(text, state, decisions=None):
 
 
 def _prohibited_clause(clause):
-    return bool(re.search(r"\b(?:do\s+not|don't|never)\b|渡さない|投げない|置かない|"
+    return bool(re.search(r"\b(?:do\s+not|don't|never|without)\b|渡さない|渡さず|投げない|置かない|"
                           r"(?:積み)?重ね(?:ない|ず)", clause, re.I))
+
+
+def handover_prohibited(instruction: str) -> bool:
+    """Whether the instruction forbids transferring an object between hands."""
+    if not instruction:
+        return False
+    from backend.app.planning.language_fallback import VERBS
+
+    prohibited = False
+    positive = False
+    handover_negation = re.compile(
+        r"(?:\b(?:do\s+not|don't|never)\b[^\n。.!！,、;]*(?:\bhand\s*over\b|\bhandover\b|\bpass\b)"
+        r"|\bwithout\s+(?:passing|handing\s*over)\b"
+        r"|\bno\s+hand[- ]?(?:over|off)\b"
+        r"|(?:手|受け)?渡さ(?:ない|ず)|受け渡ししない|ハンドオーバ[ー]?し?ない)",
+        re.I,
+    )
+    for clause in re.split(r"[。.!！,、;\n]+", instruction):
+        if not clause.strip():
+            continue
+        verbs = {match.lastgroup for match in VERBS.finditer(clause)}
+        if handover_negation.search(clause) or ("handover" in verbs and _prohibited_clause(clause)):
+            prohibited = True
+        elif "handover" in verbs and not _prohibited_clause(clause):
+            positive = True
+    return prohibited and not positive
 
 
 def validate_instruction_relations(plan, instruction, state, *, required_holders=()):
@@ -173,7 +199,7 @@ def validate_instruction_relations(plan, instruction, state, *, required_holders
     # Explicitly prohibited actions are constraints, never extra positive tasks.
     from backend.app.planning.language_fallback import VERBS
     prohibited, positive = set(), set()
-    for clause in re.split(r"[。.!！,、;]+", instruction):
+    for clause in re.split(r"(?<=ずに)|(?<=ないで)|(?<=ず)(?!に)|[。.!！,、;]+|(?=\bwithout\b)", instruction):
         verbs = {match.lastgroup for match in VERBS.finditer(clause)}
         if _prohibited_clause(clause):
             prohibited.update(verbs)
@@ -182,3 +208,5 @@ def validate_instruction_relations(plan, instruction, state, *, required_holders
     for action in plan.program["actions"]:
         if action["op"] in prohibited - positive:
             raise GroundingError(f"The instruction prohibits {action['op']}")
+    if handover_prohibited(instruction) and any(step.skill == "handover_object" for step in plan.steps):
+        raise GroundingError("The instruction prohibits handover")

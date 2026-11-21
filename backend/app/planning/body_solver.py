@@ -11,8 +11,8 @@ This module owns it. Every caller asks the same function, with an explicit *post
   arm happens to be standing somewhere else (measured: one layout answered False/True/True from three stances).
 * `current`   - from where the arm is now. Momentary, and only the motion should ask it that way.
 
-Answers are cached by (arm, pose, posture) so asking twice costs nothing and returns the identical solution -
-which is what makes "the solver is deterministic" a testable claim instead of an intention.
+Explicit seeds and canonical fixed-posture answers are cached by body, arm and pose. Implicit current-seed
+answers (including the no-canonical-posture fallback) are recomputed: movement invalidates that question.
 """
 
 from __future__ import annotations
@@ -80,14 +80,16 @@ def solve_pose(env, controller, arm: str, point, rotation, *, posture: str = 'ca
     # returned for another - a real hazard, and the reason the cache is also cleared between tests.
     key = (id(controller), arm, tuple(np.round(target, 4)), tuple(np.round(attitude, 4).ravel()),
            posture, None if seed is None else tuple(np.round(np.asarray(seed, float), 4)))
-    if key in _cache:
+    # An implicit current seed changes as the arm moves, including the canonical-policy fallback.
+    postures = canonical_postures(env, arm) if seed is None and posture != 'current' else []
+    cacheable = seed is not None or bool(postures)
+    if cacheable and key in _cache:
         return {**_cache[key], 'cached': True}
     if seed is not None:
         starts = [(None, np.asarray(seed, float))]
     elif posture == 'current':
         starts = [(None, None)]
     else:
-        postures = canonical_postures(env, arm)
         # A body that cannot describe a canonical posture still has a solver: fall back to asking from where it
         # is, and say so, rather than reporting the question as unanswerable.
         starts = ([(index, value) for index, value in enumerate(postures)] if postures else [(None, None)])
@@ -117,7 +119,7 @@ def solve_pose(env, controller, arm: str, point, rotation, *, posture: str = 'ca
         if candidate['ok']:
             best = candidate
             break
-        if best is None or candidate['residual_m'] < best['residual_m']:
+        if best is None or best['residual_m'] is None or candidate['residual_m'] < best['residual_m']:
             best = candidate
     if best is None:
         answer = {'ok': None, 'unknown': 'no measurable solve'}
@@ -125,7 +127,8 @@ def solve_pose(env, controller, arm: str, point, rotation, *, posture: str = 'ca
         answer = {**best, 'asked': asked, 'posture_policy': posture}
     if len(_cache) > 512:
         _cache.clear()
-    _cache[key] = answer
+    if cacheable:
+        _cache[key] = answer
     return answer
 
 

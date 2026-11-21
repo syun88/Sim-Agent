@@ -79,7 +79,7 @@ def cube_approach_frames(arm, center, standoff_m, *, world_x_offset=None):
 
 
 def plan_cube_approach(env, controller, arm, obj, pinch, standoff, overfly, staging_altitude, *, frames=None,
-                       start_override=None):
+                       start_override=None, refine_clearance: bool = True, ik_cache: dict | None = None):
     """Plan a screened approach route.
 
     `start_override` asks the question from a *given* configuration instead of the arm's current one. That
@@ -88,14 +88,24 @@ def plan_cube_approach(env, controller, arm, obj, pinch, standoff, overfly, stag
     now" is a momentary question the motion itself answers. Measured 2026-11-09: a feasibility answer used as a
     layout property flipped between attempts because it was computed from the current posture.
     """
+    kin = env.arm_kinematics(arm)
+    eval_pose = getattr(kin, 'evaluate_pose', None)
+    pure_ik = eval_pose is not None
+
+    def _pose_of(q):
+        if eval_pose is not None:
+            return eval_pose(q)
+        pos, rot, _, _ = kin.evaluate(q)
+        return pos, rot
+
     if start_override is not None:
         start = np.asarray(start_override, float)
-        point, rotation_at_start, _, _ = env.arm_kinematics(arm).evaluate(start)
+        point, _ = _pose_of(start)
     else:
         start = env.arm_qpos(arm)
         point = env.ee_pose(arm)[0]
-    kin = env.arm_kinematics(arm)
-    objects = {name:env.object_pose(name) for name in env.frame().objects}
+    names = getattr(env, 'object_names', None)
+    objects = {name:env.object_pose(name) for name in (names if names is not None else env.frame().objects)}
     check = getattr(kin,'empty_arm_path_is_clear',None)
     # The screen's clearance is not only the nominal 20 mm: an approach lands a few millimetres off its planned
     # path (measured 2026-11-09: 6.7-9.1 mm of displacement on the object it was reaching for), so the route
@@ -131,26 +141,53 @@ def plan_cube_approach(env, controller, arm, obj, pinch, standoff, overfly, stag
     # explicitly supplies candidate frames, each with its own fingertip offset.
     candidates = frames if frames is not None else [
         {'yaw_deg':0, 'rotation':GRASP_ROTATION, 'pinch':pinch, 'standoff':standoff}]
+    home_q = env.home_arm_qpos(arm)
+    velocity_limits = env.arm_velocity_limits(arm)
+    local_cache = ik_cache if (pure_ik and ik_cache is not None) else ({} if pure_ik else None)
+    _missing = object()
+
+    def _solve_single_seed(seed, target, attitude, att_key):
+        if local_cache is not None:
+            skey = (seed.tobytes(), np.asarray(target, float).tobytes(), att_key)
+            cached = local_cache.get(skey, _missing)
+            if cached is not _missing:
+                return cached
+        q, _, _ = controller.solve_ik(arm, target, attitude, q_init=seed)
+        if q is None:
+            sol = None
+        else:
+            actual, rotation = _pose_of(q)
+            if (np.linalg.norm(actual - target) < .004
+                    and np.linalg.norm(orientation_error(rotation, attitude)) < .04):
+                sol = q
+            else:
+                sol = None
+        if local_cache is not None:
+            local_cache[skey] = sol
+        return sol
+
+    def _solve_waypoint(prev_q, target, attitude, att_key):
+        seeds = (prev_q,) if np.array_equal(prev_q, home_q) else (prev_q, home_q)
+        for seed in seeds:
+            sol = _solve_single_seed(seed, target, attitude, att_key)
+            if sol is not None:
+                return sol
+        return None
+
     def route_for(frame, rise, staged):
         """Solve the joint route for one attitude and rise, reusing the accepted frame's offsets."""
-        attitude = frame['rotation']
+        attitude = np.asarray(frame['rotation'], float)
+        att_key = attitude.tobytes() if local_cache is not None else None
         high = frame['standoff']+np.array([0., 0., rise])
         poses = ([np.r_[point[:2],staging_altitude]] if staged else [])+[
             high, frame['standoff'], frame['pinch']]
         route = [start]
         for target in poses:
-            solved = None
-            for seed in (route[-1],env.home_arm_qpos(arm)):
-                q,_,_=controller.solve_ik(arm,target,attitude,q_init=seed)
-                if q is None:continue
-                actual,rotation,_,_=kin.evaluate(q)
-                if (np.linalg.norm(actual-target)<.004
-                        and np.linalg.norm(orientation_error(rotation,attitude))<.04):
-                    solved=q;break
+            solved = _solve_waypoint(route[-1], target, attitude, att_key)
             if solved is None:
                 return None
             route.append(solved)
-        return route, joint_spline(route,env.arm_velocity_limits(arm))
+        return route, joint_spline(route, velocity_limits)
 
     def clearance_of(frame, rise, staged):
         """How much room this route leaves, in metres. None when it cannot be built or measured."""
@@ -162,13 +199,32 @@ def plan_cube_approach(env, controller, arm, obj, pinch, standoff, overfly, stag
         route, curve = built
         return measure(route,objects,allowed_contacts=allowed,curve=curve,ceiling=CLEARANCE_CEILING_M)
 
+    rises = tuple(float(r) for r in np.linspace(overfly, 0., 5))
+    staged_options = (True, False) if staging_altitude - point[2] > .02 else (False,)
+
     found = None
     for frame in candidates:
-        for rise in np.linspace(overfly,0.,5):
-            for staged in (True,False) if staging_altitude-point[2]>.02 else (False,):
+        if pure_ik:
+            attitude = np.asarray(frame['rotation'], float)
+            att_key = attitude.tobytes()
+            # Quick pinch/standoff reachability screen: if neither home_q nor a standoff solution
+            # reaches pinch, skip solving all (rise x staged) combinations for this frame.
+            pinch_ok = _solve_single_seed(home_q, frame['pinch'], attitude, att_key) is not None
+            if not pinch_ok:
+                q_standoff = _solve_waypoint(start, frame['standoff'], attitude, att_key)
+                if q_standoff is not None:
+                    pinch_ok = _solve_single_seed(q_standoff, frame['pinch'], attitude, att_key) is not None
+            if not pinch_ok:
+                for rise in rises:
+                    for staged in staged_options:
+                        rejected.append({'yaw_deg':frame['yaw_deg'],'overfly_m':rise,
+                                         'staging':staged,'error':'IK_FAILURE'})
+                continue
+        for rise in rises:
+            for staged in staged_options:
                 built = route_for(frame, rise, staged)
                 if built is None:
-                    rejected.append({'yaw_deg':frame['yaw_deg'],'overfly_m':float(rise),
+                    rejected.append({'yaw_deg':frame['yaw_deg'],'overfly_m':rise,
                                      'staging':staged,'error':'IK_FAILURE'})
                     continue
                 route, curve = built
@@ -187,9 +243,9 @@ def plan_cube_approach(env, controller, arm, obj, pinch, standoff, overfly, stag
                 # too - a route that does not clear what the screen asks for is not a route.
                 enough = measured is None or measured >= screen_clearance
                 if screened and enough:
-                    found = (frame, float(rise), staged, route, curve)
+                    found = (frame, rise, staged, route, curve, measured)
                     break
-                rejected.append({'yaw_deg':frame['yaw_deg'],'overfly_m':float(rise),
+                rejected.append({'yaw_deg':frame['yaw_deg'],'overfly_m':rise,
                                  'staging':staged,'error':'COLLISION_PATH'})
             if found: break
         if found: break
@@ -200,10 +256,9 @@ def plan_cube_approach(env, controller, arm, obj, pinch, standoff, overfly, stag
     # The listed yaws and the five rise values only got us a route that passes. Now the angle and the height
     # are derived from the measurement: the same clearance query, maximised. A yaw or rise that cannot be
     # reached scores None and loses, so the search cannot drift somewhere unattainable.
-    frame, rise, staged, route, curve = found
-    accepted_clearance = clearance_of(frame, rise, staged)
+    frame, rise, staged, route, curve, accepted_clearance = found
     refinements = []
-    if measure is not None:
+    if measure is not None and refine_clearance and (accepted_clearance is None or accepted_clearance < CLEARANCE_CEILING_M):
         centre = frame['pinch'] + frame['rotation'] @ FINGERTIP_MIDPOINT[arm]
         standoff_distance = float(np.linalg.norm(frame['standoff'] - frame['pinch']))
         yaw_now = float(frame['yaw_deg'])
