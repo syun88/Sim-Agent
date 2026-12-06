@@ -478,6 +478,8 @@ def plan_minimal_transit(
     min_clearance_m: float = 0.020,
     target_clearance_m: float = 0.003,
     allow_clearance_exit: bool = False,
+    allow_two_stage: bool = True,
+    fast_only: bool = False,
 ) -> tuple[list[np.ndarray] | None, float]:
     """Plan the shortest-excursion collision-clear joint route from q_start to q_goal.
 
@@ -501,6 +503,34 @@ def plan_minimal_transit(
     if clear:
         return [q0, qg], gap
 
+    # Fast impossibility check: if either fixed endpoint already fails the requested
+    # clearance, no intermediate waypoint can ever make [q0, ..., qg] pass.
+    goal_clear, goal_gap = path_is_clear_generic(
+        env,
+        arm,
+        [qg, qg],
+        objects=objects,
+        allowed_objects=allowed_objects,
+        min_clearance_m=min_clearance_m,
+        target_clearance_m=target_clearance_m,
+        allow_clearance_exit=False,
+    )
+    if not goal_clear:
+        return None, goal_gap
+    if not allow_clearance_exit:
+        start_clear, start_gap = path_is_clear_generic(
+            env,
+            arm,
+            [q0, q0],
+            objects=objects,
+            allowed_objects=allowed_objects,
+            min_clearance_m=min_clearance_m,
+            target_clearance_m=target_clearance_m,
+            allow_clearance_exit=False,
+        )
+        if not start_clear:
+            return None, start_gap
+
     try:
         kin = env.arm_kinematics(arm)
     except Exception:
@@ -510,6 +540,24 @@ def plan_minimal_transit(
     pg, rg = _pose_of(kin, qg)
     mid_xy = 0.5 * (p0 + pg)
     side_sign = 1.0 if arm == "left" else -1.0
+
+    # Test zero-IK home-blended mid-postures first (< 2 ms) before expensive IK via-point searches
+    home_q = np.asarray(env.home_arm_qpos(arm), float)
+    for blend in (0.45, 0.75, 1.0):
+        q_mid = (1.0 - blend) * q0 + blend * home_q
+        route = [q0, q_mid, qg]
+        clear_blend, gap_blend = path_is_clear_generic(
+            env,
+            arm,
+            route,
+            objects=objects,
+            allowed_objects=allowed_objects,
+            min_clearance_m=min_clearance_m,
+            target_clearance_m=target_clearance_m,
+            allow_clearance_exit=allow_clearance_exit,
+        )
+        if clear_blend:
+            return route, gap_blend
 
     # Try escalating minimal clearance arcs:
     # (a) L-corner back-off behind obstacle before lateral sweep (clears tall necks like wine_bottle cleanly)
@@ -527,11 +575,12 @@ def plan_minimal_transit(
         ("lift_goal_rot_14", np.array([mid_xy[0], mid_xy[1], max(p0[2], pg[2]) + 0.14]), rg),
         ("goal_above_10", np.array([pg[0], pg[1], pg[2] + 0.10]), rg),
     ]
-    for _, mid_pos, mid_rot in via_candidates:
+    active_via = via_candidates[:4] if fast_only else via_candidates
+    for _, mid_pos, mid_rot in active_via:
         q_mid_sol = solve_minimal_ik(
             env, controller, arm, mid_pos, mid_rot, q_now=0.5 * (q0 + qg), free_z_rot=False
         )
-        if q_mid_sol is None:
+        if q_mid_sol is None and not fast_only:
             q_mid_sol = solve_minimal_ik(
                 env,
                 controller,
@@ -558,23 +607,8 @@ def plan_minimal_transit(
         if clear_arc:
             return route, gap_arc
 
-    # Also test staging through home-blended mid-posture if direct arcs hit a tall obstacle (e.g. bottle neck)
-    home_q = np.asarray(env.home_arm_qpos(arm), float)
-    for blend in (0.45, 0.75, 1.0):
-        q_mid = (1.0 - blend) * q0 + blend * home_q
-        route = [q0, q_mid, qg]
-        clear_blend, gap_blend = path_is_clear_generic(
-            env,
-            arm,
-            route,
-            objects=objects,
-            allowed_objects=allowed_objects,
-            min_clearance_m=min_clearance_m,
-            target_clearance_m=target_clearance_m,
-            allow_clearance_exit=allow_clearance_exit,
-        )
-        if clear_blend:
-            return route, gap_blend
+    if fast_only or not allow_two_stage:
+        return None, gap
 
     # 2-stage transit ([q0, q_escape, q_above_goal, qg]) when a tall obstacle sits near start or goal
     bmap = _object_bounds_map(env, exclude=allowed_objects)
@@ -609,7 +643,19 @@ def plan_minimal_transit(
                 yaw_candidates_deg=(0.0, 30.0, -30.0, 60.0, -60.0),
             )
         if sa is not None:
-            above_sols.append(sa.q)
+            # Prune any q_above whose final descent [q_above, qg] already fails clearance
+            desc_ok, _ = path_is_clear_generic(
+                env,
+                arm,
+                [sa.q, qg],
+                objects=objects,
+                allowed_objects=allowed_objects,
+                min_clearance_m=min_clearance_m,
+                target_clearance_m=target_clearance_m,
+                allow_clearance_exit=False,
+            )
+            if desc_ok:
+                above_sols.append(sa.q)
 
     if above_sols:
         for ep in escape_positions:

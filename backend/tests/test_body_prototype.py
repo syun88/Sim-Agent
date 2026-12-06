@@ -488,7 +488,7 @@ def test_brain_and_body_support_pour_style_keep_holding_pour_all_and_small_volum
 
 
 def test_universal_brain_body_modifiers_and_ops_work_across_all_actions():
-    from backend.app.body.contracts import BodyGoal
+    from backend.app.body.contracts import BodyGoal, PoseFreedom, SafetyConstraints
     from backend.app.planning.task_program import TaskAction, TaskProgram, compile_program
 
     mixed_state = {
@@ -551,6 +551,22 @@ def test_universal_brain_body_modifiers_and_ops_work_across_all_actions():
     assert records[2]["skill"] == "move_relative"
     assert records[2]["achieved_displacement_m"] == pytest.approx(0.08, abs=0.015)
     assert env.pinch_established("red_cube", "left") is True
+
+    # 3) Cluttered mixed-scene wine_bottle grasp succeeds even with careful=True (30 mm requested clearance)
+    mixed_env = _KinematicMockEnv(scene_profile="wine")
+    mixed_env._objects["red_cube"] = (np.array([0.44, 0.15, 1.032]), np.eye(3))
+    mixed_env._objects["blue_cube"] = (np.array([0.50, -0.22, 1.032]), np.eye(3))
+    mixed_ctrl = _StubController(mixed_env)
+    mixed_body = BodyExecutor(mixed_env, mixed_ctrl)
+    engaged = mixed_body.engage_contact(
+        "left",
+        "wine_bottle",
+        PoseFreedom(free_z_rot=True, symmetric_faces=0),
+        SafetyConstraints(min_obstacle_clearance_m=0.030, joint_limit_margin_rad=0.03, careful=True),
+        preferred_yaw_deg=35.0,
+    )
+    assert mixed_env.pinch_established("wine_bottle", "left") is True
+    assert engaged["object_rose_m"] > 0.015
 
 
 def test_brain_collapses_pick_handover_place_with_free_z_rot():
@@ -1038,7 +1054,7 @@ def test_agent_planner_answer_observation_is_llm_backed_and_scene_agnostic(monke
 
 
 def test_body_executor_handover_from_unheld_and_release():
-    from backend.app.body.contracts import BodyGoal
+    from backend.app.body.contracts import BodyGoal, PoseFreedom, SafetyConstraints
 
     env = _KinematicMockEnv()
     ctrl = _StubController(env)
