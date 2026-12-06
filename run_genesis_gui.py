@@ -12,7 +12,6 @@ import uuid
 
 from dotenv import load_dotenv
 import httpx
-import numpy as np
 
 from backend.app.agent.world_state import build_world_state
 from backend.app.agent.task_agent import TaskAgent
@@ -132,23 +131,71 @@ def main() -> None:
     executor = make_executor(env)
     active_id = None
     last_publish = 0.0
-    last_control = 0.0
     last_viewer_refresh = 0.0
     stop_cache = False
     scene_has_tasks = False
 
+    import threading
+
+    _state_post_lock = threading.Lock()
+    _state_post_pending: dict | None = None
+    _state_post_cond = threading.Condition(_state_post_lock)
+    _ownership_lost = False
+
+    def _control_and_state_worker():
+        nonlocal stop_cache, _state_post_pending, _ownership_lost
+        bg_client = httpx.Client(base_url=args.backend_url, timeout=1.0)
+        last_poll = 0.0
+        try:
+            while True:
+                payload = None
+                with _state_post_cond:
+                    if _state_post_pending is None:
+                        _state_post_cond.wait(timeout=0.15)
+                    if _state_post_pending is not None:
+                        payload = _state_post_pending
+                        _state_post_pending = None
+                if payload is not None:
+                    try:
+                        resp = bg_client.post('/api/genesis/state', json=payload)
+                        resp.raise_for_status()
+                    except httpx.HTTPStatusError as exc:
+                        if exc.response.status_code == 409:
+                            _ownership_lost = True
+                    except httpx.TransportError:
+                        pass
+                tid = active_id
+                now = time.monotonic()
+                if tid and now - last_poll >= 0.25:
+                    try:
+                        stop_cache = bool(bg_client.get(f'/api/genesis/control/{tid}', timeout=0.5).json().get('stop', False))
+                        last_poll = now
+                    except httpx.TransportError:
+                        pass
+        finally:
+            bg_client.close()
+
+    threading.Thread(target=_control_and_state_worker, name='genesis-broker-sync', daemon=True).start()
+
     def publish(event=None, force=False, **payload):
-        nonlocal last_publish
+        nonlocal last_publish, _state_post_pending
+        if _ownership_lost:
+            raise RuntimeError('Another viewer took ownership; stopping this simulation')
         if not force and time.monotonic() - last_publish < .75:
             return
         body = {'viewer_id': viewer_id, 'task_id': active_id, 'provider': planner.configured_provider,
                 'world_state': build_world_state(env), **payload}
         if event:
             body['event'] = event
+        last_publish = time.monotonic()
+        if not force:
+            with _state_post_cond:
+                _state_post_pending = body
+                _state_post_cond.notify()
+            return
         try:
             response = client.post('/api/genesis/state', json=body)
             response.raise_for_status()
-            last_publish = time.monotonic()
         except httpx.HTTPStatusError as exc:
             if exc.response.status_code == 409:
                 raise RuntimeError('Another viewer took ownership; stopping this simulation') from None
@@ -156,95 +203,21 @@ def main() -> None:
             pass
 
     def should_stop(refresh_viewer: bool = True):
-        nonlocal last_control, stop_cache, last_viewer_refresh
+        nonlocal last_viewer_refresh
         # Private IK/collision searches can run without advancing physics.
         # Pump the native window on the same main thread while they work.
         now = time.monotonic()
         if refresh_viewer and now - last_viewer_refresh > .016:
             env.refresh_viewer()
             last_viewer_refresh = now
-        stream_frame()
-        if active_id and now - last_control > .25:
+        if active_id:
             publish()
-            try:
-                stop_cache = client.get(f'/api/genesis/control/{active_id}', timeout=.5).json().get('stop', False)
-                last_control = time.monotonic()
-            except httpx.TransportError:
-                pass
         return stop_cache
-
-    # A live view for the browser: when the native desktop viewer is open, offscreen
-    # FBO streaming steals the viewer's render lock and blocks on glReadPixels, so it
-    # defaults to off unless OPENARM_STREAM_VIEW=1 is explicitly set.
-    default_stream_view = '0' if os.environ.get('GENESIS_SHOW_VIEWER', '1') != '0' else '1'
-    stream_view = os.environ.get('OPENARM_STREAM_VIEW', default_stream_view) != '0'
-    stream_fps = max(1.0, float(os.environ.get('OPENARM_STREAM_FPS', '15')))
-    stream_interval = 1.0 / stream_fps
-
-    import io as _io
-    import threading
-    from PIL import Image
-
-    class _FrameStreamer:
-        def __init__(self, url: str):
-            self._url = url
-            self._cond = threading.Condition()
-            self._pending: np.ndarray | None = None
-            self._closed = False
-            self._thread = threading.Thread(target=self._run, name='frame-streamer', daemon=True)
-            self._thread.start()
-
-        def submit(self, image: np.ndarray) -> None:
-            snapshot = np.array(image, dtype=np.uint8, copy=True)
-            with self._cond:
-                self._pending = snapshot
-                self._cond.notify()
-
-        def _run(self) -> None:
-            upload_client = httpx.Client(timeout=2.0)
-            try:
-                while True:
-                    with self._cond:
-                        while self._pending is None and not self._closed:
-                            self._cond.wait()
-                        if self._closed:
-                            return
-                        image = self._pending
-                        self._pending = None
-                    try:
-                        buffer = _io.BytesIO()
-                        Image.fromarray(image).save(buffer, format='JPEG', quality=75)
-                        upload_client.post(self._url, content=buffer.getvalue())
-                    except Exception:
-                        pass
-            finally:
-                upload_client.close()
-
-    frame_streamer = _FrameStreamer(f'{args.backend_url}/api/genesis/frame') if stream_view else None
-    last_frame = 0.0
-
-    def stream_frame(force: bool = False):
-        nonlocal last_frame
-        if not stream_view or frame_streamer is None:
-            return
-        now = time.monotonic()
-        if not force and now - last_frame < stream_interval:
-            return
-        last_frame = now
-        try:
-            image = env.render(720, 480)
-            if image is None:
-                return
-            frame_streamer.submit(image)
-        except Exception:
-            # A view that cannot be rendered must never disturb the run.
-            pass
 
     def emit(event, **payload):
         status = payload.pop('status', 'VERIFYING' if event == 'verifying' else 'EXECUTING')
         publish(event, force=True, status=status, **payload)
         env.refresh_viewer()
-        stream_frame(force=True)
 
     def observe_step():
         # SPH can make a 0.4s simulated gripper wait take many wall-clock seconds.
@@ -275,7 +248,6 @@ def main() -> None:
             executor.reset_context()
             scene_has_tasks = False
             env.step(20)
-            stream_frame(force=True)
             last_publish = 0.
             publish('scene_ready', force=True, status='EXECUTING' if user_selected else 'PLANNING', detail=None)
             return
@@ -300,7 +272,6 @@ def main() -> None:
         env.step_observer = observe_step
         env.planning_pulse=should_stop
         env.step(200)
-        stream_frame(force=True)
         last_publish = 0.
         publish('scene_ready', force=True, status='EXECUTING' if user_selected else 'PLANNING', detail=None)
 
@@ -333,7 +304,6 @@ def main() -> None:
         env.step_observer = observe_step
         env.planning_pulse=should_stop
         env.step(200)
-        stream_frame(force=True)
         remember_selection(robot_id)
         last_publish = 0.
         publish('robot_ready', force=True, status='EXECUTING', detail=None)
@@ -341,7 +311,6 @@ def main() -> None:
     print(f'Ready: {planner.configured_provider}; arm motion {executor.controller.motion_speed:g}x; '
           f'target pacing {env.simulation_speed:g}x '
           f'(limited by computation). Open {args.backend_url}/simple', flush=True)
-    stream_frame(force=True)
     with ThreadPoolExecutor(max_workers=1) as planning_pool:
         def language_call(fn, *arguments):
             # The provider works off an immutable snapshot in a worker. Every
@@ -370,16 +339,14 @@ def main() -> None:
                     now_idle = time.monotonic()
                     if now_idle - getattr(env, '_last_idle_wine_step', 0.0) >= .25:
                         env.step(1)
-                        stream_frame()
                         env._last_idle_wine_step = now_idle
                     time.sleep(.05)
                 else:
                     env.step(2)
-                    stream_frame()
                     time.sleep(.016)
                 continue
             active_id = command['task_id']
-            stop_cache, last_control = False, 0.0
+            stop_cache = False
             body = {'viewer_id': viewer_id, 'task_id': active_id, 'instruction': command.get('instruction')}
             try:
                 if should_stop():

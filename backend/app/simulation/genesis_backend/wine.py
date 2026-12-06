@@ -290,14 +290,21 @@ class WineWorld:
             h_sq = h * h
             inv_h = 1.0 / h
             k_norm = 8.0 / np.pi * (inv_h * inv_h * inv_h)
+            k_grad = 6.0 * k_norm * inv_h * inv_h
             psize = float(sph._particle_size)
+            q_psize = psize * inv_h
+            if q_psize <= 0.5:
+                w_psize = k_norm * (6.0 * q_psize * q_psize * q_psize - 6.0 * q_psize * q_psize + 1.0)
+            else:
+                omq_p = 1.0 - q_psize
+                w_psize = 2.0 * k_norm * (omq_p * omq_p * omq_p)
             pv = float(sph._particle_volume)
             base_den = pv * k_norm
             visc_eps = 0.01 * h_sq
             xsph_coef = float(self.liquid_xsph)
             sph_dt = float(self._sph_substep_dt)
 
-            h_skin = 1.30 * h
+            h_skin = 1.28 * h
             h_skin_sq = h_skin * h_skin
             skin_margin = h_skin - h
             rebuild_disp_sq = (0.5 * skin_margin) ** 2
@@ -305,13 +312,24 @@ class WineWorld:
 
             sph._vsh_slot_size = qd.field(gs.qd_int, shape=(VSH_SLOTS,))
             sph._vsh_slot_start = qd.field(gs.qd_int, shape=(VSH_SLOTS,))
-            sph._vsh_cur_cnt = qd.field(gs.qd_int, shape=(1,))
             sph._vsh_cell_p = qd.field(gs.qd_int, shape=(n_p,))
             sph._vsh_nbr_cnt = qd.field(gs.qd_int, shape=(n_p,))
             sph._vsh_nbr_idx = qd.field(gs.qd_int, shape=(n_p, MAX_NBR))
             sph._vsh_ref_pos = qd.Vector.field(3, dtype=gs.qd_float, shape=(n_p,))
             sph._vsh_needs_rebuild = qd.field(gs.qd_int, shape=(1,))
             sph._vsh_overflow = qd.field(gs.qd_int, shape=(1,))
+            vsh_state = {"dirty": True, "rebuilds_since_reorder": 0}
+            self._vsh_state = vsh_state
+
+            for setter_name in ("set_particles_pos", "set_particles_vel", "set_particles_active"):
+                orig_setter = getattr(self.liquid, setter_name, None)
+                if callable(orig_setter):
+                    def _make_dirty_setter(fn):
+                        def _wrapped(*args, **kwargs):
+                            vsh_state["dirty"] = True
+                            return fn(*args, **kwargs)
+                        return _wrapped
+                    setattr(self.liquid, setter_name, _make_dirty_setter(orig_setter))
 
             info_np = sph.particles_info.to_numpy()
             uniform_keys = ("rho", "mass", "stiffness", "exponent", "mu", "gamma")
@@ -321,7 +339,10 @@ class WineWorld:
             u_stiff = float(info_np["stiffness"][0]) if is_uniform else 0.0
             u_expnt = float(info_np["exponent"][0]) if is_uniform else 0.0
             u_mu = float(info_np["mu"][0]) if is_uniform else 0.0
-            u_gamma_over_m = (float(info_np["gamma"][0]) / max(1e-20, u_mass)) if is_uniform else 0.0
+            u_gamma = float(info_np["gamma"][0]) if is_uniform else 0.0
+            u_visc_k = 10.0 * u_mu * u_mass
+            u_pres_k = -u_rho0 * pv
+            u_gamma_over_m = (u_gamma / max(1e-20, u_mass)) if is_uniform else 0.0
 
             @qd.func
             def _vsh_slot(gx: qd.i32, gy: qd.i32, gz: qd.i32) -> qd.i32:
@@ -330,8 +351,6 @@ class WineWorld:
             @qd.kernel
             def _vsh_reorder_and_build_nbr(self_s: qd.template()):
                 self_s._vsh_slot_size.fill(0)
-                self_s._vsh_slot_start.fill(0)
-                self_s._vsh_cur_cnt[0] = 0
                 self_s._vsh_overflow[0] = 0
                 self_s._vsh_needs_rebuild[0] = 0
                 self_s.particles_ng_reordered.active.fill(False)
@@ -344,8 +363,12 @@ class WineWorld:
                         gz = qd.floor(pos_i[2] * inv_cell, gs.qd_int)
                         qd.atomic_add(self_s._vsh_slot_size[_vsh_slot(gx, gy, gz)], 1)
 
-                for i_s in range(VSH_SLOTS):
-                    self_s._vsh_slot_start[i_s] = qd.atomic_add(self_s._vsh_cur_cnt[0], self_s._vsh_slot_size[i_s])
+                for _ in range(1):
+                    cur = gs.qd_int(0)
+                    for i_s in range(VSH_SLOTS):
+                        cnt_s = self_s._vsh_slot_size[i_s]
+                        self_s._vsh_slot_start[i_s] = cur
+                        cur += cnt_s
 
                 for i_p in range(n_p):
                     if self_s.particles_ng[i_p, 0].active:
@@ -375,24 +398,24 @@ class WineWorld:
                         cnt = gs.qd_int(0)
                         for ox, oy, oz in qd.ndrange((-1, 2), (-1, 2), (-1, 2)):
                             slot_idx = _vsh_slot(bx + ox, by + oy, bz + oz)
-                            start = self_s._vsh_slot_start[slot_idx]
-                            end = start + self_s._vsh_slot_size[slot_idx]
-                            for j_p in range(start, end):
-                                if i_p != j_p:
-                                    d_sq = (pos_i - self_s.particles_reordered[j_p, 0].pos).norm_sqr()
-                                    if d_sq < h_skin_sq:
-                                        if cnt < MAX_NBR:
-                                            self_s._vsh_nbr_idx[i_p, cnt] = j_p
-                                            cnt += 1
-                                        else:
-                                            self_s._vsh_overflow[0] = 1
+                            sz = self_s._vsh_slot_size[slot_idx]
+                            if sz > 0:
+                                start = self_s._vsh_slot_start[slot_idx]
+                                end = start + sz
+                                for j_p in range(start, end):
+                                    if i_p != j_p:
+                                        d_sq = (pos_i - self_s.particles_reordered[j_p, 0].pos).norm_sqr()
+                                        if d_sq < h_skin_sq:
+                                            if cnt < MAX_NBR:
+                                                self_s._vsh_nbr_idx[i_p, cnt] = j_p
+                                                cnt += 1
+                                            else:
+                                                self_s._vsh_overflow[0] = 1
                         self_s._vsh_nbr_cnt[i_p] = cnt
 
             @qd.kernel
             def _vsh_build_nbr_inplace(self_s: qd.template()):
                 self_s._vsh_slot_size.fill(0)
-                self_s._vsh_slot_start.fill(0)
-                self_s._vsh_cur_cnt[0] = 0
                 self_s._vsh_overflow[0] = 0
                 self_s._vsh_needs_rebuild[0] = 0
 
@@ -404,8 +427,12 @@ class WineWorld:
                         gz = qd.floor(pos_i[2] * inv_cell, gs.qd_int)
                         qd.atomic_add(self_s._vsh_slot_size[_vsh_slot(gx, gy, gz)], 1)
 
-                for i_s in range(VSH_SLOTS):
-                    self_s._vsh_slot_start[i_s] = qd.atomic_add(self_s._vsh_cur_cnt[0], self_s._vsh_slot_size[i_s])
+                for _ in range(1):
+                    cur = gs.qd_int(0)
+                    for i_s in range(VSH_SLOTS):
+                        cnt_s = self_s._vsh_slot_size[i_s]
+                        self_s._vsh_slot_start[i_s] = cur
+                        cur += cnt_s
 
                 for i_p in range(n_p):
                     if self_s.particles_ng_reordered[i_p, 0].active:
@@ -429,18 +456,20 @@ class WineWorld:
                         cnt = gs.qd_int(0)
                         for ox, oy, oz in qd.ndrange((-1, 2), (-1, 2), (-1, 2)):
                             slot_idx = _vsh_slot(bx + ox, by + oy, bz + oz)
-                            start = self_s._vsh_slot_start[slot_idx]
-                            end = start + self_s._vsh_slot_size[slot_idx]
-                            for idx in range(start, end):
-                                j_p = self_s._vsh_cell_p[idx]
-                                if i_p != j_p:
-                                    d_sq = (pos_i - self_s.particles_reordered[j_p, 0].pos).norm_sqr()
-                                    if d_sq < h_skin_sq:
-                                        if cnt < MAX_NBR:
-                                            self_s._vsh_nbr_idx[i_p, cnt] = j_p
-                                            cnt += 1
-                                        else:
-                                            self_s._vsh_overflow[0] = 1
+                            sz = self_s._vsh_slot_size[slot_idx]
+                            if sz > 0:
+                                start = self_s._vsh_slot_start[slot_idx]
+                                end = start + sz
+                                for idx in range(start, end):
+                                    j_p = self_s._vsh_cell_p[idx]
+                                    if i_p != j_p:
+                                        d_sq = (pos_i - self_s.particles_reordered[j_p, 0].pos).norm_sqr()
+                                        if d_sq < h_skin_sq:
+                                            if cnt < MAX_NBR:
+                                                self_s._vsh_nbr_idx[i_p, cnt] = j_p
+                                                cnt += 1
+                                            else:
+                                                self_s._vsh_overflow[0] = 1
                         self_s._vsh_nbr_cnt[i_p] = cnt
 
             @qd.kernel
@@ -484,20 +513,27 @@ class WineWorld:
                             bz = qd.floor(ref_i[2] * inv_cell, gs.qd_int)
                             for ox, oy, oz in qd.ndrange((-1, 2), (-1, 2), (-1, 2)):
                                 slot_idx = _vsh_slot(bx + ox, by + oy, bz + oz)
-                                start = self_s._vsh_slot_start[slot_idx]
-                                end = start + self_s._vsh_slot_size[slot_idx]
-                                for idx in range(start, end):
-                                    j_p = self_s._vsh_cell_p[idx]
-                                    if i_p != j_p:
-                                        d_sq = (pos_i - self_s.particles_reordered[j_p, 0].pos).norm_sqr()
-                                        if d_sq < h_sq:
-                                            den += _cubic_w(qd.sqrt(d_sq))
+                                sz = self_s._vsh_slot_size[slot_idx]
+                                if sz > 0:
+                                    start = self_s._vsh_slot_start[slot_idx]
+                                    end = start + sz
+                                    for idx in range(start, end):
+                                        j_p = self_s._vsh_cell_p[idx]
+                                        if i_p != j_p:
+                                            d_sq = (pos_i - self_s.particles_reordered[j_p, 0].pos).norm_sqr()
+                                            if d_sq < h_sq:
+                                                den += _cubic_w(qd.sqrt(d_sq))
                         rho0 = u_rho0 if qd.static(is_uniform) else self_s.particles_info_reordered[i_p, 0].rho
                         stiff = u_stiff if qd.static(is_uniform) else self_s.particles_info_reordered[i_p, 0].stiffness
                         expnt = u_expnt if qd.static(is_uniform) else self_s.particles_info_reordered[i_p, 0].exponent
                         rho = qd.max((base_den + pv * den) * rho0, rho0)
+                        inv_rho = 1.0 / rho
+                        p_val = stiff * (qd.pow(rho / rho0, expnt) - 1.0)
                         self_s.particles_reordered[i_p, 0].rho = rho
-                        self_s.particles_reordered[i_p, 0].p = stiff * (qd.pow(rho / rho0, expnt) - 1.0)
+                        self_s.particles_reordered[i_p, 0].p = p_val
+                        # Reuse WCSPH-unused fields to cache dp = p / rho^2 and 1 / rho for neighbor loops
+                        self_s.particles_reordered[i_p, 0].drho = p_val * (inv_rho * inv_rho)
+                        self_s.particles_reordered[i_p, 0].dfsph_factor = inv_rho
 
             @qd.func
             def _pair_force(
@@ -516,33 +552,56 @@ class WineWorld:
                 d_sq = d_ij.norm_sqr()
                 if d_sq < h_sq:
                     dist = qd.sqrt(d_sq)
-                    mass_j = u_mass if qd.static(is_uniform) else self_s.particles_info_reordered[j_p, 0].mass
-                    rho0_j = u_rho0 if qd.static(is_uniform) else self_s.particles_info_reordered[j_p, 0].rho
-
-                    eff_dist = dist if dist > psize else psize
-                    if eff_dist <= h:
-                        acc_delta -= gamma_over_m * mass_j * d_ij * _cubic_w(eff_dist)
-
+                    q = dist * inv_h
                     vel_j = self_s.particles_reordered[j_p, 0].vel
-                    rho_j = self_s.particles_reordered[j_p, 0].rho
-
+                    inv_rho_j = self_s.particles_reordered[j_p, 0].dfsph_factor
                     if qd.static(xsph_coef > 0.0):
-                        w_ij = _cubic_w(dist)
-                        xsph_delta += (mass_j / (0.5 * (rho_i + rho_j))) * w_ij * (vel_j - vel_i)
+                        rho_j = self_s.particles_reordered[j_p, 0].rho
+                        mass_j_x = u_mass if qd.static(is_uniform) else self_s.particles_info_reordered[j_p, 0].mass
+                        xsph_delta = (mass_j_x / (0.5 * (rho_i + rho_j))) * _cubic_w(dist) * (vel_j - vel_i)
 
-                    if dist > 1e-5:
-                        q = dist * inv_h
-                        coeff = gs.qd_float(0.0)
-                        if q <= 0.5:
-                            coeff = 6.0 * k_norm * q * (3.0 * q - 2.0) * inv_h / dist
+                    if qd.static(is_uniform):
+                        if dist > 1e-5:
+                            coeff = gs.qd_float(0.0)
+                            w_eff = w_psize
+                            if q <= 0.5:
+                                coeff = k_grad * (3.0 * q - 2.0)
+                                if q > q_psize:
+                                    q2 = q * q
+                                    w_eff = k_norm * (6.0 * q2 * q - 6.0 * q2 + 1.0)
+                            else:
+                                omq = 1.0 - q
+                                omq2 = omq * omq
+                                coeff = -k_grad * omq2 / q
+                                if q > q_psize:
+                                    w_eff = 2.0 * k_norm * omq2 * omq
+                            v_ij = (vel_i - vel_j).dot(d_ij)
+                            dp_j = self_s.particles_reordered[j_p, 0].drho
+                            scalar = (
+                                u_visc_k * inv_rho_j * v_ij / (d_sq + visc_eps)
+                                + u_pres_k * (dp_i + dp_j)
+                            ) * coeff - u_gamma * w_eff
+                            acc_delta = scalar * d_ij
                         else:
-                            omq = 1.0 - q
-                            coeff = -6.0 * k_norm * (omq * omq) * inv_h / dist
-                        v_ij = (vel_i - vel_j).dot(d_ij)
-                        visc_term = 10.0 * mu_i * (mass_j / rho_j) * v_ij / (d_sq + visc_eps) * coeff
-                        dp_j = self_s.particles_reordered[j_p, 0].p / (rho_j * rho_j)
-                        pres_term = -rho0_j * pv * (dp_i + dp_j) * coeff
-                        acc_delta += (visc_term + pres_term) * d_ij
+                            acc_delta = (-u_gamma * w_psize) * d_ij
+                    else:
+                        mass_j = self_s.particles_info_reordered[j_p, 0].mass
+                        rho0_j = self_s.particles_info_reordered[j_p, 0].rho
+                        eff_dist = dist if dist > psize else psize
+                        if eff_dist <= h:
+                            acc_delta -= gamma_over_m * mass_j * d_ij * _cubic_w(eff_dist)
+                        if dist > 1e-5:
+                            coeff = gs.qd_float(0.0)
+                            if q <= 0.5:
+                                coeff = k_grad * (3.0 * q - 2.0)
+                            else:
+                                omq = 1.0 - q
+                                coeff = -k_grad * (omq * omq) / q
+                            v_ij = (vel_i - vel_j).dot(d_ij)
+                            visc_term = 10.0 * mu_i * (mass_j * inv_rho_j) * v_ij / (d_sq + visc_eps) * coeff
+                            dp_j = self_s.particles_reordered[j_p, 0].drho
+                            pres_term = -rho0_j * pv * (dp_i + dp_j) * coeff
+                            acc_delta += (visc_term + pres_term) * d_ij
 
                 return acc_delta, xsph_delta
 
@@ -556,7 +615,7 @@ class WineWorld:
                         pos_i = self_s.particles_reordered[i_p, 0].pos
                         vel_i = self_s.particles_reordered[i_p, 0].vel
                         rho_i = self_s.particles_reordered[i_p, 0].rho
-                        dp_i = self_s.particles_reordered[i_p, 0].p / (rho_i * rho_i)
+                        dp_i = self_s.particles_reordered[i_p, 0].drho
                         mu_i = u_mu if qd.static(is_uniform) else self_s.particles_info_reordered[i_p, 0].mu
                         gamma_over_m = (
                             u_gamma_over_m
@@ -571,7 +630,8 @@ class WineWorld:
                                     pos_i, vel_i, rho_i, dp_i, mu_i, gamma_over_m, j_p, self_s
                                 )
                                 acc += da
-                                dv_xsph += dx
+                                if qd.static(xsph_coef > 0.0):
+                                    dv_xsph += dx
                         else:
                             ref_i = self_s._vsh_ref_pos[i_p]
                             bx = qd.floor(ref_i[0] * inv_cell, gs.qd_int)
@@ -579,17 +639,23 @@ class WineWorld:
                             bz = qd.floor(ref_i[2] * inv_cell, gs.qd_int)
                             for ox, oy, oz in qd.ndrange((-1, 2), (-1, 2), (-1, 2)):
                                 slot_idx = _vsh_slot(bx + ox, by + oy, bz + oz)
-                                start = self_s._vsh_slot_start[slot_idx]
-                                end = start + self_s._vsh_slot_size[slot_idx]
-                                for idx in range(start, end):
-                                    j_p = self_s._vsh_cell_p[idx]
-                                    if i_p != j_p:
-                                        da, dx = _pair_force(
-                                            pos_i, vel_i, rho_i, dp_i, mu_i, gamma_over_m, j_p, self_s
-                                        )
-                                        acc += da
-                                        dv_xsph += dx
-                        self_s.particles_reordered[i_p, 0].acc = sph_dt * acc + xsph_coef * dv_xsph
+                                sz = self_s._vsh_slot_size[slot_idx]
+                                if sz > 0:
+                                    start = self_s._vsh_slot_start[slot_idx]
+                                    end = start + sz
+                                    for idx in range(start, end):
+                                        j_p = self_s._vsh_cell_p[idx]
+                                        if i_p != j_p:
+                                            da, dx = _pair_force(
+                                                pos_i, vel_i, rho_i, dp_i, mu_i, gamma_over_m, j_p, self_s
+                                            )
+                                            acc += da
+                                            if qd.static(xsph_coef > 0.0):
+                                                dv_xsph += dx
+                        if qd.static(xsph_coef > 0.0):
+                            self_s.particles_reordered[i_p, 0].acc = sph_dt * acc + xsph_coef * dv_xsph
+                        else:
+                            self_s.particles_reordered[i_p, 0].acc = sph_dt * acc
 
             @qd.kernel
             def _fast_advect_velocity(self_s: qd.template()):
@@ -693,6 +759,129 @@ class WineWorld:
                             )
                     return vel
 
+                @qd.func
+                def _couple_particle_with_geoms(
+                    self_c: qd.template(),
+                    pos_world: gs.qd_vec3,
+                    vel: gs.qd_vec3,
+                    mass: gs.qd_float,
+                    pressure: gs.qd_float,
+                    i_b: qd.i32,
+                    geoms_state: array_class.GeomsState,
+                    geoms_info: array_class.GeomsInfo,
+                    links_state: array_class.LinksState,
+                    rigid_info: array_class.RigidInfo,
+                    sdf_info: array_class.SDFInfo,
+                    collider_static_config: qd.template(),
+                ) -> gs.qd_vec3:
+                    for (
+                        i_g,
+                        is_plane,
+                        is_fixed,
+                        link_idx,
+                        coup_softness,
+                        coup_cutoff,
+                        band,
+                        r_sq,
+                    ) in qd.static(geom_meta):
+                        g_pos = geoms_state.pos[i_g, i_b]
+                        g_quat = geoms_state.quat[i_g, i_b]
+                        if qd.static(is_plane):
+                            pos_mesh = gu.qd_inv_transform_by_trans_quat(pos_world, g_pos, g_quat)
+                            geom_data = geoms_info.data[i_g]
+                            plane_normal = gs.qd_vec3([geom_data[0], geom_data[1], geom_data[2]])
+                            signed_dist = pos_mesh.dot(plane_normal)
+                            if signed_dist < coup_cutoff:
+                                influence = qd.min(qd.exp(-signed_dist / coup_softness), 1.0)
+                                if influence > 0.1:
+                                    normal_rigid = gu.qd_transform_by_quat(plane_normal, g_quat)
+                                    vel = _collide_particle(
+                                        self_c,
+                                        pos_world,
+                                        vel,
+                                        mass,
+                                        normal_rigid,
+                                        influence,
+                                        i_g,
+                                        i_b,
+                                        link_idx,
+                                        geoms_info,
+                                        links_state,
+                                        rigid_info,
+                                        is_fixed,
+                                    )
+                        else:
+                            if (pos_world - g_pos).norm_sqr() < r_sq:
+                                pos_mesh = gu.qd_inv_transform_by_trans_quat(pos_world, g_pos, g_quat)
+                                pos_sdf = gu.qd_transform_by_T(
+                                    pos_mesh, sdf_info.geoms_info.T_mesh_to_sdf[i_g]
+                                )
+                                in_band = False
+                                signed_dist = gs.qd_float(0.0)
+                                if sdf_mod.sdf_func_is_outside_sdf_grid(i_g, pos_sdf, sdf_info):
+                                    signed_dist = sdf_mod.sdf_func_proxy_sdf(i_g, pos_sdf, sdf_info)
+                                    in_band = signed_dist < band
+                                else:
+                                    res = sdf_info.geoms_info.sdf_res[i_g]
+                                    base = qd.min(qd.floor(pos_sdf, gs.qd_int), res - 2)
+                                    coarse_cell = base // 4
+                                    coarse_res = sdf_info.geoms_info.sdf_coarse_res[i_g]
+                                    coarse_lb = sdf_info.geoms_sdf_coarse_val[
+                                        sdf_info.geoms_info.sdf_coarse_cell_start[i_g]
+                                        + (coarse_cell[0] * coarse_res[1] + coarse_cell[1]) * coarse_res[2]
+                                        + coarse_cell[2]
+                                    ]
+                                    if not (coarse_lb - 1e-6 * (1.0 + qd.abs(coarse_lb)) >= band):
+                                        signed_dist = sdf_mod.sdf_func_true_sdf(i_g, pos_sdf, sdf_info)
+                                        in_band = signed_dist < band
+                                if in_band:
+                                    influence = gs.qd_float(0.0)
+                                    if signed_dist < coup_cutoff:
+                                        influence = qd.min(qd.exp(-signed_dist / coup_softness), 1.0)
+                                    need_pressure = False
+                                    if qd.static(not is_fixed):
+                                        need_pressure = signed_dist < support_r and pressure > 0.0
+                                    if influence > 0.1 or need_pressure:
+                                        grad_sdf = sdf_mod.sdf_func_grad(
+                                            i_g, pos_sdf, geoms_info, rigid_info, sdf_info, collider_static_config
+                                        )
+                                        normal_rigid = gu.qd_normalize(
+                                            gu.qd_transform_by_quat(grad_sdf, g_quat), rigid_info.EPS[None]
+                                        )
+                                        if influence > 0.1:
+                                            vel = _collide_particle(
+                                                self_c,
+                                                pos_world,
+                                                vel,
+                                                mass,
+                                                normal_rigid,
+                                                influence,
+                                                i_g,
+                                                i_b,
+                                                link_idx,
+                                                geoms_info,
+                                                links_state,
+                                                rigid_info,
+                                                is_fixed,
+                                            )
+                                        if qd.static(not is_fixed) and need_pressure:
+                                            pressure_force = (
+                                                -2.0
+                                                * pressure
+                                                * pv_coup
+                                                * self_c.sph_solver.cubic_kernel_plane_integral(signed_dist)
+                                                * normal_rigid
+                                            )
+                                            self_c.rigid_solver._func_apply_coupling_force(
+                                                link_idx,
+                                                i_b,
+                                                pos_world,
+                                                pressure_force * inv_rigid_every,
+                                                links_state,
+                                            )
+                                            vel = vel - pressure_force * (sph_dt_coup / mass)
+                    return vel
+
                 @qd.kernel
                 def _fast_sph_rigid(
                     self_c: qd.template(),
@@ -715,115 +904,69 @@ class WineWorld:
                                 else self_c.sph_solver.particles_info_reordered[i_p, i_b].mass
                             )
                             pressure = self_c.sph_solver.particles_reordered[i_p, i_b].p
-                            for (
-                                i_g,
-                                is_plane,
-                                is_fixed,
-                                link_idx,
-                                coup_softness,
-                                coup_cutoff,
-                                band,
-                                r_sq,
-                            ) in qd.static(geom_meta):
-                                g_pos = geoms_state.pos[i_g, i_b]
-                                g_quat = geoms_state.quat[i_g, i_b]
-                                if qd.static(is_plane):
-                                    pos_mesh = gu.qd_inv_transform_by_trans_quat(pos_world, g_pos, g_quat)
-                                    geom_data = geoms_info.data[i_g]
-                                    plane_normal = gs.qd_vec3([geom_data[0], geom_data[1], geom_data[2]])
-                                    signed_dist = pos_mesh.dot(plane_normal)
-                                    if signed_dist < coup_cutoff:
-                                        influence = qd.min(qd.exp(-signed_dist / coup_softness), 1.0)
-                                        if influence > 0.1:
-                                            normal_rigid = gu.qd_transform_by_quat(plane_normal, g_quat)
-                                            vel = _collide_particle(
-                                                self_c,
-                                                pos_world,
-                                                vel,
-                                                mass,
-                                                normal_rigid,
-                                                influence,
-                                                i_g,
-                                                i_b,
-                                                link_idx,
-                                                geoms_info,
-                                                links_state,
-                                                rigid_info,
-                                                is_fixed,
-                                            )
-                                else:
-                                    if (pos_world - g_pos).norm_sqr() < r_sq:
-                                        pos_mesh = gu.qd_inv_transform_by_trans_quat(pos_world, g_pos, g_quat)
-                                        pos_sdf = gu.qd_transform_by_T(
-                                            pos_mesh, sdf_info.geoms_info.T_mesh_to_sdf[i_g]
-                                        )
-                                        in_band = False
-                                        signed_dist = gs.qd_float(0.0)
-                                        if sdf_mod.sdf_func_is_outside_sdf_grid(i_g, pos_sdf, sdf_info):
-                                            signed_dist = sdf_mod.sdf_func_proxy_sdf(i_g, pos_sdf, sdf_info)
-                                            in_band = signed_dist < band
-                                        else:
-                                            res = sdf_info.geoms_info.sdf_res[i_g]
-                                            base = qd.min(qd.floor(pos_sdf, gs.qd_int), res - 2)
-                                            coarse_cell = base // 4
-                                            coarse_res = sdf_info.geoms_info.sdf_coarse_res[i_g]
-                                            coarse_lb = sdf_info.geoms_sdf_coarse_val[
-                                                sdf_info.geoms_info.sdf_coarse_cell_start[i_g]
-                                                + (coarse_cell[0] * coarse_res[1] + coarse_cell[1]) * coarse_res[2]
-                                                + coarse_cell[2]
-                                            ]
-                                            if not (coarse_lb - 1e-6 * (1.0 + qd.abs(coarse_lb)) >= band):
-                                                signed_dist = sdf_mod.sdf_func_true_sdf(i_g, pos_sdf, sdf_info)
-                                                in_band = signed_dist < band
-                                        if in_band:
-                                            influence = gs.qd_float(0.0)
-                                            if signed_dist < coup_cutoff:
-                                                influence = qd.min(qd.exp(-signed_dist / coup_softness), 1.0)
-                                            need_pressure = False
-                                            if qd.static(not is_fixed):
-                                                need_pressure = signed_dist < support_r and pressure > 0.0
-                                            if influence > 0.1 or need_pressure:
-                                                grad_sdf = sdf_mod.sdf_func_grad(
-                                                    i_g, pos_sdf, geoms_info, rigid_info, sdf_info, collider_static_config
-                                                )
-                                                normal_rigid = gu.qd_normalize(
-                                                    gu.qd_transform_by_quat(grad_sdf, g_quat), rigid_info.EPS[None]
-                                                )
-                                                if influence > 0.1:
-                                                    vel = _collide_particle(
-                                                        self_c,
-                                                        pos_world,
-                                                        vel,
-                                                        mass,
-                                                        normal_rigid,
-                                                        influence,
-                                                        i_g,
-                                                        i_b,
-                                                        link_idx,
-                                                        geoms_info,
-                                                        links_state,
-                                                        rigid_info,
-                                                        is_fixed,
-                                                    )
-                                                if qd.static(not is_fixed) and need_pressure:
-                                                    pressure_force = (
-                                                        -2.0
-                                                        * pressure
-                                                        * pv_coup
-                                                        * self_c.sph_solver.cubic_kernel_plane_integral(signed_dist)
-                                                        * normal_rigid
-                                                    )
-                                                    self_c.rigid_solver._func_apply_coupling_force(
-                                                        link_idx,
-                                                        i_b,
-                                                        pos_world,
-                                                        pressure_force * inv_rigid_every,
-                                                        links_state,
-                                                    )
-                                                    vel = vel - pressure_force * (sph_dt_coup / mass)
+                            vel = _couple_particle_with_geoms(
+                                self_c,
+                                pos_world,
+                                vel,
+                                mass,
+                                pressure,
+                                i_b,
+                                geoms_state,
+                                geoms_info,
+                                links_state,
+                                rigid_info,
+                                sdf_info,
+                                collider_static_config,
+                            )
                             self_c.sph_solver.particles_reordered[i_p, i_b].vel = vel
 
                 coupler.sph_rigid = types.MethodType(_fast_sph_rigid, coupler)
+
+                if can_fast_wcsph:
+                    @qd.kernel
+                    def _fast_sph_rigid_and_advect(
+                        self_c: qd.template(),
+                        geoms_state: array_class.GeomsState,
+                        geoms_info: array_class.GeomsInfo,
+                        links_state: array_class.LinksState,
+                        rigid_info: array_class.RigidInfo,
+                        sdf_info: array_class.SDFInfo,
+                        collider_static_config: qd.template(),
+                    ):
+                        sph_s = self_c.sph_solver
+                        for i_p in range(n_p):
+                            if sph_s.particles_ng_reordered[i_p, 0].active:
+                                pos_world = sph_s.particles_reordered[i_p, 0].pos
+                                vel = sph_s.particles_reordered[i_p, 0].vel + sph_s.particles_reordered[i_p, 0].acc
+                                mass = (
+                                    uniform_mass_val
+                                    if qd.static(use_uniform_mass)
+                                    else sph_s.particles_info_reordered[i_p, 0].mass
+                                )
+                                pressure = sph_s.particles_reordered[i_p, 0].p
+                                vel = _couple_particle_with_geoms(
+                                    self_c,
+                                    pos_world,
+                                    vel,
+                                    mass,
+                                    pressure,
+                                    0,
+                                    geoms_state,
+                                    geoms_info,
+                                    links_state,
+                                    rigid_info,
+                                    sdf_info,
+                                    collider_static_config,
+                                )
+                                new_pos = pos_world + sph_dt_coup * vel
+                                corrected_pos, corrected_vel = sph_s.boundary.impose_pos_vel(new_pos, vel)
+                                sph_s.particles_reordered[i_p, 0].vel = corrected_vel
+                                sph_s.particles_reordered[i_p, 0].pos = corrected_pos
+                                disp_sq = (corrected_pos - sph_s._vsh_ref_pos[i_p]).norm_sqr()
+                                if disp_sq >= rebuild_disp_sq:
+                                    sph_s._vsh_needs_rebuild[0] = 1
+
+                    coupler._openarm_sph_rigid_and_advect = types.MethodType(_fast_sph_rigid_and_advect, coupler)
 
         if can_fast_wcsph and not getattr(sim, "_requires_grad", False):
             dyn_coup_pairs = tuple(
@@ -884,11 +1027,19 @@ class WineWorld:
                     for idx_l, i_l in qd.static(dyn_coup_link_pairs):
                         links_state.root_COM[i_l, 0] = saved_l_com[idx_l]
 
+            use_fused_coup = (
+                bool(active_coup)
+                and hasattr(coupler, "_openarm_sph_rigid_and_advect")
+                and not getattr(getattr(coupler, "mpm_solver", None), "is_active", False)
+                and not getattr(coupler, "_rigid_pbd", False)
+                and not getattr(getattr(coupler, "fem_solver", None), "is_active", False)
+            )
             fast_stats = {
                 "installed": True,
                 "eff_rigid_every": eff_rigid_every,
                 "active_coup_geoms": len(active_coup),
                 "dyn_coup_geoms": n_dyn_g,
+                "fused_coup_advect": use_fused_coup,
                 "steps": 0,
                 "substeps": 0,
                 "rigid_substeps": 0,
@@ -928,44 +1079,66 @@ class WineWorld:
                         total_sub = self_sim._substeps
                         last_sub = total_sub - 1
                         fast_stats["substeps"] += total_sub
+                        geoms_state = rigid_s.dyn_state.geoms
+                        geoms_info = rigid_s.dyn_info.geoms
+                        links_state = rigid_s.dyn_state.links
+                        rigid_info = rigid_s.rigid_info
+                        sdf_info = rigid_s.collider._sdf._sdf_info if use_fused_coup else None
+                        collider_cfg = rigid_s.collider.collider_config if use_fused_coup else None
+
                         for sub_idx in range(total_sub):
                             k = sub_idx % eff_rigid_every
                             if eff_rigid_every > 1 and n_dyn_g > 0 and k == 0:
-                                _save_dyn_coupling_poses(rigid_s.dyn_state.geoms, rigid_s.dyn_state.links)
+                                _save_dyn_coupling_poses(geoms_state, links_state)
 
                             if sph_s.is_active:
-                                if sub_idx == 0:
+                                if vsh_state["dirty"]:
                                     sph_s._openarm_reorder_and_build_nbr()
+                                    vsh_state["dirty"] = False
+                                    vsh_state["rebuilds_since_reorder"] = 0
                                     if int(sph_s._vsh_overflow[0]) != 0:
                                         fast_stats["overflow_builds"] += 1
                                 elif int(sph_s._vsh_needs_rebuild[0]) != 0:
-                                    sph_s._openarm_build_nbr_inplace()
+                                    if vsh_state["rebuilds_since_reorder"] >= 16:
+                                        sph_s._openarm_copy_to_particles()
+                                        sph_s._openarm_reorder_and_build_nbr()
+                                        vsh_state["rebuilds_since_reorder"] = 0
+                                    else:
+                                        sph_s._openarm_build_nbr_inplace()
+                                        vsh_state["rebuilds_since_reorder"] += 1
                                     fast_stats["verlet_rebuilds"] += 1
                                     if int(sph_s._vsh_overflow[0]) != 0:
                                         fast_stats["overflow_builds"] += 1
                                 sph_s._openarm_compute_rho_p()
                                 sph_s._openarm_compute_forces_fused()
-                                sph_s._openarm_advect_velocity()
-
-                            cpl.couple(0)
-
-                            if sph_s.is_active:
-                                sph_s._openarm_advect_position(1 if sub_idx < last_sub else 0)
+                                if use_fused_coup:
+                                    cpl._openarm_sph_rigid_and_advect(
+                                        geoms_state,
+                                        geoms_info,
+                                        links_state,
+                                        rigid_info,
+                                        sdf_info,
+                                        collider_cfg,
+                                    )
+                                else:
+                                    sph_s._openarm_advect_velocity()
+                                    cpl.couple(0)
+                                    sph_s._openarm_advect_position(1)
                                 if sub_idx == last_sub:
                                     sph_s._openarm_copy_to_particles()
+                            else:
+                                cpl.couple(0)
 
                             if eff_rigid_every == 1:
                                 rigid_s.substep(0)
                                 fast_stats["rigid_substeps"] += 1
                             elif k == eff_rigid_every - 1:
                                 if n_dyn_g > 0:
-                                    _restore_dyn_coupling_poses(rigid_s.dyn_state.geoms, rigid_s.dyn_state.links)
+                                    _restore_dyn_coupling_poses(geoms_state, links_state)
                                 rigid_s.substep(0)
                                 fast_stats["rigid_substeps"] += 1
                             elif n_dyn_g > 0:
-                                _extrapolate_dyn_coupling_poses(
-                                    rigid_s.dyn_state.geoms, rigid_s.dyn_state.links, rigid_s.rigid_info
-                                )
+                                _extrapolate_dyn_coupling_poses(geoms_state, links_state, rigid_info)
 
                             self_sim._cur_substep_global += 1
 
@@ -996,6 +1169,9 @@ class WineWorld:
 
     def reset(self, *, tilt_degrees=0., bottle_position=None):
         self.surface_renderer.reset()
+        vsh_state = getattr(self, "_vsh_state", None)
+        if vsh_state is not None:
+            vsh_state["dirty"] = True
         rigid_dt = getattr(self, "_rigid_substep_dt", None)
         if rigid_dt is not None:
             sim = getattr(self.scene, "sim", None)
@@ -1018,6 +1194,9 @@ class WineWorld:
     def park(self, *, bottle_position=(0.55, 3.0, -0.915), glass_position=(0.68, 3.0, -1.000)):
         """Park vessels off-cell and deactivate SPH particles when another scene profile is active."""
         self.surface_renderer.reset()
+        vsh_state = getattr(self, "_vsh_state", None)
+        if vsh_state is not None:
+            vsh_state["dirty"] = True
         rigid_dt = getattr(self, "_rigid_substep_dt", None)
         if rigid_dt is not None:
             sim = getattr(self.scene, "sim", None)

@@ -20,17 +20,22 @@ def reconstruct_surface(points: np.ndarray, radius: float):
     if not len(points):
         return np.empty((0, 3)), np.empty((0, 3), dtype=np.int32), np.empty((0, 3))
     pts = np.ascontiguousarray(points, dtype=np.float32)
+    origin = pts.min(axis=0)
+    local_pts = np.ascontiguousarray(pts - origin, dtype=np.float32)
     last_exc: Exception | None = None
-    for cube_size, iso in ((0.8, 0.6), (0.78, 0.58), (0.83, 0.62)):
+    for cube_size, iso in ((0.95, 0.6), (0.9, 0.58), (1.0, 0.62)):
         try:
             data, _ = pysplashsurf.reconstruction_pipeline(
-                pts, particle_radius=radius,
+                local_pts, particle_radius=radius,
                 smoothing_length=2., cube_size=cube_size, iso_surface_threshold=iso,
-                mesh_smoothing_weights=True, mesh_smoothing_iters=8,
-                normals_smoothing_iters=5, mesh_cleanup=True, compute_normals=True,
-                multi_threading=False,
+                mesh_smoothing_weights=True, mesh_smoothing_iters=4,
+                normals_smoothing_iters=2, mesh_cleanup=True, compute_normals=True,
+                multi_threading=True,
             )
-            return (data.mesh.vertices.copy(), data.mesh.triangles.copy(),
+            verts = data.mesh.vertices.copy()
+            if len(verts):
+                verts = verts + origin
+            return (verts, data.mesh.triangles.copy(),
                     data.point_attributes["normals"].copy())
         except RuntimeError as exc:
             last_exc = exc
@@ -62,7 +67,7 @@ class LiquidSurfaceRenderer:
         self.closed = False
         self.asynchronous = asynchronous
         self._last_start_time = 0.0
-        self._min_interval_s = 0.10 if asynchronous else 0.0
+        self._min_interval_s = 0.020 if asynchronous else 0.0
         self._worker = threading.Thread(target=self._worker_loop, name="fluid-surface", daemon=True)
         self._worker.start()
         # Override this scene's SPH upload only, without modifying the installed
