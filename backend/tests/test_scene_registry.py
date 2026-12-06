@@ -94,6 +94,19 @@ def test_in_place_scene_switch_places_and_parks_objects_without_rebuilding():
     assert env._objects == ('red_cube', 'blue_cube')
     assert len(calls) == 3
 
+    # Verify in-place switch updates live viewer camera pose when a viewer is attached.
+    cam_poses = []
+    env._scene = SimpleNamespace(
+        viewer=SimpleNamespace(
+            is_alive=lambda: True,
+            set_camera_pose=lambda **kw: cam_poses.append(kw),
+        )
+    )
+    env.switch_scene('wine')
+    env.switch_scene('cubes')
+    assert len(cam_poses) == 2
+    assert cam_poses[0]['pos'] != cam_poses[1]['pos']
+
     env._wine = None
     assert env.supports_scene_switch('wine') is False
     assert env.supports_scene_switch('cubes') is True

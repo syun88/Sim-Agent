@@ -25,10 +25,10 @@ PARTICLE_SIZE = float(os.environ.get("OPENARM_WINE_PARTICLE_MM", "2.5")) / 1000.
 # 0.5ms substep was unstable. The current 62.5us substep also damps the dynamic
 # vessel's pressure ringing, which a fixed-vessel-only diagnostic did not expose.
 # These coefficients are not a calibrated material model of a particular wine.
-LIQUID_MU = .003
-LIQUID_XSPH = float(os.environ.get("OPENARM_WINE_XSPH", "0.0"))
-LIQUID_GAMMA = .00015
-LIQUID_STIFFNESS = 500.
+LIQUID_MU = .0008
+LIQUID_XSPH = float(os.environ.get("OPENARM_WINE_XSPH", "0.01"))
+LIQUID_GAMMA = .00008
+LIQUID_STIFFNESS = 420.
 WINE_DT = float(os.environ.get("OPENARM_WINE_DT_MS", "2")) / 1000.
 WINE_SUBSTEPS = int(os.environ.get("OPENARM_WINE_SUBSTEPS", "32"))
 WINE_RIGID_EVERY = int(os.environ.get("OPENARM_WINE_RIGID_EVERY", "1"))
@@ -136,7 +136,7 @@ def inside_cavity(points, inner_z, inner_radius, margin):
 def vessel_xml(name: str, fixed: bool) -> str:
     bottle = name == "wine_bottle"
     kind = "bottle" if bottle else "glass"
-    rgba = ".24 .43 .28 .28" if bottle else ".65 .84 .91 .30"
+    rgba = ".20 .39 .24 .24" if bottle else ".72 .88 .94 .26"
     visuals = ["bottle_open"] if bottle else ["glass_base", "glass_stem", "glass_bowl"]
     visual_assets = "".join(f'<mesh name="{part}" file="{ASSETS / (part + ".obj")}"/>' for part in visuals)
     visual_geoms = "".join(f'<geom group="1" type="mesh" mesh="{part}" contype="0" conaffinity="0" mass="0" rgba="{rgba}"/>'
@@ -201,13 +201,13 @@ class WineWorld:
         min_res = int(os.environ["OPENARM_WINE_SDF_MIN_RES"]) if "OPENARM_WINE_SDF_MIN_RES" in os.environ else int(settings.get('min_res', SDF_MIN_RES))
         max_res = int(os.environ["OPENARM_WINE_SDF_MAX_RES"]) if "OPENARM_WINE_SDF_MAX_RES" in os.environ else int(settings.get('max_res', SDF_MAX_RES))
         material = gs.materials.Rigid(
-            needs_coup=True, coup_friction=.2, coup_softness=.0003,
+            needs_coup=True, coup_friction=.08, coup_softness=.0003,
             sdf_cell_size=cell_mm / 1000.,
             sdf_min_res=min_res,
             sdf_max_res=max_res)
         self.bottle = scene.add_entity(gs.morphs.MJCF(file=vessel_xml("wine_bottle", fixed_bottle), pos=tuple(self.bottle_start),
                                                     convexify=False, watertighten=None), material=material,
-                                      surface=gs.surfaces.Default(vis_mode="visual", roughness=.15, double_sided=False))
+                                      surface=gs.surfaces.Default(vis_mode="visual", roughness=.08, double_sided=False))
         # One physical bottle, with convex grip/support contacts and a hollow SDF
         # for fluid. The contact proxies must not turn the liquid cavity solid.
         for geom in self.bottle.geoms:
@@ -215,16 +215,27 @@ class WineWorld:
                 geom._needs_coup = False
         self.glass = scene.add_entity(gs.morphs.MJCF(file=vessel_xml("wine_glass", True), pos=tuple(self.glass_start),
                                                    convexify=False, watertighten=None),
-                                      material=material.model_copy(update={"coup_friction": .8}),
-                                      surface=gs.surfaces.Default(vis_mode="visual", roughness=.12, double_sided=False))
+                                      material=material.model_copy(update={"coup_friction": .65}),
+                                      surface=gs.surfaces.Default(vis_mode="visual", roughness=.06, double_sided=False))
+        use_recon_surface = os.environ.get("OPENARM_WINE_SURFACE", "particle").strip().lower() == "recon"
         self.liquid = scene.add_entity(
             gs.morphs.Cylinder(pos=tuple(self.bottle_start + [0, 0, -.085 + .012 + .020]), radius=.021, height=.040),
             material=gs.materials.SPH.Liquid(rho=990., mu=self.liquid_mu, gamma=LIQUID_GAMMA,
                                               stiffness=LIQUID_STIFFNESS, sampler="regular"),
-            surface=gs.surfaces.Default(color=(.42, .008, .025, 1.), roughness=.12,
-                                        vis_mode="recon"), name="red_wine")
-        from .fluid_surface import LiquidSurfaceRenderer
-        self.surface_renderer = LiquidSurfaceRenderer(scene, self.liquid, asynchronous=async_surface)
+            surface=gs.surfaces.Default(
+                color=(.55, .020, .055, .92) if not use_recon_surface else (.46, .012, .036, 1.0),
+                roughness=.04,
+                vis_mode="recon" if use_recon_surface else "particle",
+            ), name="red_wine")
+        if use_recon_surface:
+            from .fluid_surface import LiquidSurfaceRenderer
+            self.surface_renderer = LiquidSurfaceRenderer(scene, self.liquid, asynchronous=async_surface)
+        else:
+            class _NoopSurfaceRenderer:
+                reconstruction_seconds = 0.0
+                def reset(self): pass
+                def close(self): pass
+            self.surface_renderer = _NoopSurfaceRenderer()
         self.initial_particles = None
         self.ml_per_particle = 0.
 
@@ -704,7 +715,10 @@ class WineWorld:
                     is_fixed = bool(g.link.is_fixed)
                     link_idx = int(g.link.idx)
                     coup_softness = max(1e-10, float(g.coup_softness))
-                    coup_cutoff = 2.31 * coup_softness
+                    # Finite-radius particle boundary standoff keeps particles inside the thin 1.75 mm
+                    # bottle shell (and prevents crossing the SDF midline or poking through the glass visual).
+                    wall_standoff = 0.0 if is_plane else (0.00050 if is_fixed else 0.00085)
+                    coup_cutoff = 2.31 * coup_softness + wall_standoff
                     band = support_r if (not is_fixed and support_r > coup_cutoff) else coup_cutoff
                     if is_plane:
                         r_sq = 0.0
@@ -712,7 +726,7 @@ class WineWorld:
                         r_bound = float(np.linalg.norm(g.init_verts, axis=1).max())
                         r_sq = (r_bound + band) ** 2
                     geom_meta.append(
-                        (i_g, is_plane, is_fixed, link_idx, coup_softness, coup_cutoff, band, r_sq)
+                        (i_g, is_plane, is_fixed, link_idx, coup_softness, wall_standoff, coup_cutoff, band, r_sq)
                     )
                 geom_meta = tuple(geom_meta)
 
@@ -780,6 +794,7 @@ class WineWorld:
                         is_fixed,
                         link_idx,
                         coup_softness,
+                        wall_standoff,
                         coup_cutoff,
                         band,
                         r_sq,
@@ -835,9 +850,10 @@ class WineWorld:
                                         signed_dist = sdf_mod.sdf_func_true_sdf(i_g, pos_sdf, sdf_info)
                                         in_band = signed_dist < band
                                 if in_band:
+                                    eff_dist = signed_dist - wall_standoff
                                     influence = gs.qd_float(0.0)
                                     if signed_dist < coup_cutoff:
-                                        influence = qd.min(qd.exp(-signed_dist / coup_softness), 1.0)
+                                        influence = qd.min(qd.exp(-eff_dist / coup_softness), 1.0)
                                     need_pressure = False
                                     if qd.static(not is_fixed):
                                         need_pressure = signed_dist < support_r and pressure > 0.0
@@ -864,6 +880,30 @@ class WineWorld:
                                                 rigid_info,
                                                 is_fixed,
                                             )
+                                            # Gentle Baumgarte depenetration keeps particles from creeping
+                                            # across the thin 1.75 mm shell midline where grad_sdf flips outward.
+                                            if eff_dist < 0.0 and signed_dist > -0.00055:
+                                                vel_r = qd.Vector.zero(gs.qd_float, 3)
+                                                if qd.static(not is_fixed):
+                                                    vel_r = self_c.rigid_solver._func_vel_at_point(
+                                                        pos_world=pos_world,
+                                                        link_idx=link_idx,
+                                                        i_b=i_b,
+                                                        links_state=links_state,
+                                                    )
+                                                vn = (vel - vel_r).dot(normal_rigid)
+                                                push_v = qd.min((-eff_dist) * (0.28 / sph_dt_coup), 0.35)
+                                                if vn < push_v:
+                                                    dv_push = (push_v - vn) * normal_rigid
+                                                    vel = vel + dv_push
+                                                    if qd.static(not is_fixed):
+                                                        self_c.rigid_solver._func_apply_coupling_force(
+                                                            link_idx,
+                                                            i_b,
+                                                            pos_world,
+                                                            (-mass * dv_push / sph_dt_coup) * inv_rigid_every,
+                                                            links_state,
+                                                        )
                                         if qd.static(not is_fixed) and need_pressure:
                                             pressure_force = (
                                                 -2.0

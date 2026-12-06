@@ -22,12 +22,13 @@ def reconstruct_surface(points: np.ndarray, radius: float):
     pts = np.ascontiguousarray(points, dtype=np.float32)
     origin = pts.min(axis=0)
     local_pts = np.ascontiguousarray(pts - origin, dtype=np.float32)
+    render_radius = float(radius) * 0.88
     last_exc: Exception | None = None
-    for cube_size, iso in ((0.95, 0.6), (0.9, 0.58), (1.0, 0.62)):
+    for cube_size, iso in ((0.84, 0.62), (0.90, 0.60), (0.95, 0.60)):
         try:
             data, _ = pysplashsurf.reconstruction_pipeline(
-                local_pts, particle_radius=radius,
-                smoothing_length=2., cube_size=cube_size, iso_surface_threshold=iso,
+                local_pts, particle_radius=render_radius,
+                smoothing_length=2.10, cube_size=cube_size, iso_surface_threshold=iso,
                 mesh_smoothing_weights=True, mesh_smoothing_iters=4,
                 normals_smoothing_iters=2, mesh_cleanup=True, compute_normals=True,
                 multi_threading=True,
@@ -67,7 +68,7 @@ class LiquidSurfaceRenderer:
         self.closed = False
         self.asynchronous = asynchronous
         self._last_start_time = 0.0
-        self._min_interval_s = 0.020 if asynchronous else 0.0
+        self._min_interval_s = 0.033 if asynchronous else 0.0
         self._worker = threading.Thread(target=self._worker_loop, name="fluid-surface", daemon=True)
         self._worker.start()
         # Override this scene's SPH upload only, without modifying the installed
@@ -131,7 +132,8 @@ class LiquidSurfaceRenderer:
         if render_mesh is None:
             return
         self._node = self.context.add_node(render_mesh)
-        self.context.create_node_seg(self.liquid.idx, self._node)
+        if getattr(self.scene.visualizer, "cameras", None):
+            self.context.create_node_seg(self.liquid.idx, self._node)
 
     def _start(self, points):
         snapshot = points.copy()

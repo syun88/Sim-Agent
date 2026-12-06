@@ -28,6 +28,7 @@ from __future__ import annotations
 import importlib.util
 import os
 import threading
+import time
 
 import numpy as np
 
@@ -351,6 +352,12 @@ class GenesisOpenArmV2Environment(SimulationBackend):
         self._scene = self._gs.Scene(
             sim_options=self._gs.options.SimOptions(dt=fluid_dt if build_wine else .001,
                                                   substeps=fluid_substeps if build_wine else 1),
+            vis_options=self._gs.options.VisOptions(
+                # Shadow maps double pure-Python pyrender draw time (holding render_lock + GIL).
+                # Disable by default for smooth 60 FPS interaction; set OPENARM_VIEWER_SHADOWS=1 to enable.
+                shadow=os.getenv("OPENARM_VIEWER_SHADOWS", "0").strip() == "1",
+                particle_size_scale=0.88,
+            ),
             # The default viewer looks at the opaque front of the official cell.
             # Place the camera inside the cell so both hands and cubes stay visible.
             viewer_options=self._gs.options.ViewerOptions(
@@ -540,6 +547,7 @@ class GenesisOpenArmV2Environment(SimulationBackend):
         self._gravity_kinematics = OfficialGravityKinematics(self._meta.model)
         self._sim_step = 0
         self._state_epoch = 0
+        self._last_vis_update = 0.0
         self._cached_qpos_epoch = -1
         self._cached_qpos = None
         self._base_keyframe_qpos = self._meta.keyframe_qpos
@@ -585,6 +593,16 @@ class GenesisOpenArmV2Environment(SimulationBackend):
         self._active_wine = 'wine' in needs
         self._update_active_objects()
         self.reset(randomize=randomize, seed=seed, shuffle_sides=shuffle_sides)
+        scene = getattr(self, '_scene', None)
+        viewer = getattr(scene, 'viewer', None) if scene is not None else None
+        if viewer is not None and hasattr(viewer, 'set_camera_pose'):
+            try:
+                if viewer.is_alive():
+                    pos = (.78, 0., 1.75) if self._active_wine else NATIVE_CAMERA_POSITION
+                    lookat = (.40, .07, 1.13) if self._active_wine else NATIVE_CAMERA_LOOKAT
+                    viewer.set_camera_pose(pos=pos, lookat=lookat)
+            except Exception:
+                pass
 
     def _arm_descendants(self, side: str) -> list:
         """Every link carried by one arm, including the gripper, in link order."""

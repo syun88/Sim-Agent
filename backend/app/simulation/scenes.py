@@ -41,7 +41,7 @@ SCENES: dict[str, dict] = {
         # particles through the bottle bottom wall during upright lift even on stock Genesis. Keeping 20 SPH
         # substeps (150 us, mu=0.002) with WineWorld.optimize_coupling() and rigid_every=2 (0.30 ms rigid dt)
         # preserves 0.0 mL spill on the full 37 mL E2E pour while advancing ~239 ms sim / wall s (~5.2x faster).
-        'fluid': {'particle_mm': 3.5, 'dt_ms': 3, 'substeps': 20, 'mu': 0.002, 'xsph': 0.0, 'rigid_every': 2},
+        'fluid': {'particle_mm': 3.5, 'dt_ms': 3, 'substeps': 20, 'mu': 0.0008, 'xsph': 0.01, 'rigid_every': 2},
         'verified': True,
         'note': 'builds in ~13 s cached (~220 s cold) at 0.7 mm / 240 coupling SDF (official 0.4 mm stalls)',
         'warnings': [],

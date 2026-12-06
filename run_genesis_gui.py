@@ -93,14 +93,26 @@ def main() -> None:
     robot_id = get_profile(args.robot or selected_robot())['id']
     _install_thread_dump()
     print(f'Building {robot_id} on Genesis...', flush=True)
-    host_all_scenes = os.environ.get('OPENARM_HOST_ALL_SCENES', '0').strip().lower() in {'1', 'true', 'yes', 'on'}
+    host_all_raw = os.environ.get('OPENARM_HOST_ALL_SCENES', 'auto').strip().lower()
+    host_all_mode = (
+        'on' if host_all_raw in {'1', 'true', 'yes', 'on'}
+        else 'off' if host_all_raw in {'0', 'false', 'no', 'off'}
+        else 'auto'
+    )
     initial_scene = args.scene or os.environ.get('OPENARM_SCENE') or 'cubes'
+    # In 'auto' mode: pure cubes starts fast without building SPH/SDF; starting in wine/mixed
+    # (or switching to wine/mixed once) upgrades to a unified host so all subsequent switches
+    # between cubes/wine/mixed run in-place in <0.3 s without rebuilding Genesis.
+    initial_host_all = (
+        robot_id == 'openarm_v2'
+        and (host_all_mode == 'on' or (host_all_mode == 'auto' and initial_scene in {'wine', 'mixed'}))
+    )
     env = create_backend(
         initial_scene if robot_id == 'openarm_v2' else 'cubes',
         robot_id=robot_id,
-        host_all_scenes=(host_all_scenes and robot_id == 'openarm_v2'),
+        host_all_scenes=initial_host_all,
     )
-    env.step(200)
+    env.step(20 if getattr(env, '_active_wine', False) else 60)
     # Ask the body itself whether it answers everything the skills will drive it with, and leave the answer
     # where a person or a port can read it. A real arm's backend is validated the same way.
     # A measurement harness, not a feature: bias what the planner reads so "would this survive a real camera?"
@@ -254,15 +266,19 @@ def main() -> None:
         if scene_has_tasks and not user_selected:
             raise PlannerProviderError('SCENE_CHANGE_REQUIRED',
                 '現在の作業結果を維持しています。新しい指示のためにシーンを作り直しません。別のシーンは起動時に --scene で選択してください。')
+        rebuild_host_all = (
+            getattr(env, 'robot_id', 'openarm_v2') == 'openarm_v2'
+            and host_all_mode != 'off'
+        )
         publish('scene_preparing', force=True, status='PREPARING_SCENE', detail='Preparing ' + profile + ' scene')
         client.post('/api/genesis/register', json={'viewer_id': viewer_id, 'provider': planner.configured_provider}).raise_for_status()
         env.close()
         try:
-            env = create_backend(profile, host_all_scenes=host_all_scenes)
+            env = create_backend(profile, host_all_scenes=rebuild_host_all)
         except Exception:
             import genesis as gs
             gs.destroy()
-            env = create_backend('cubes', host_all_scenes=host_all_scenes)
+            env = create_backend('cubes', host_all_scenes=(host_all_mode == 'on'))
             env.step_observer = observe_step
             executor = make_executor(env)
             publish(force=True)
@@ -271,7 +287,7 @@ def main() -> None:
         scene_has_tasks = False
         env.step_observer = observe_step
         env.planning_pulse=should_stop
-        env.step(200)
+        env.step(20 if getattr(env, '_active_wine', False) else 60)
         last_publish = 0.
         publish('scene_ready', force=True, status='EXECUTING' if user_selected else 'PLANNING', detail=None)
 
@@ -290,11 +306,11 @@ def main() -> None:
         previous_scene = env.scene_profile
         env.close()
         try:
-            env = create_backend('cubes', robot_id=robot_id, host_all_scenes=(host_all_scenes and robot_id == 'openarm_v2'))
+            env = create_backend('cubes', robot_id=robot_id, host_all_scenes=(host_all_mode == 'on' and robot_id == 'openarm_v2'))
         except Exception:
             import genesis as gs
             gs.destroy()
-            env = create_backend(previous_scene, robot_id=current_id, host_all_scenes=(host_all_scenes and current_id == 'openarm_v2'))
+            env = create_backend(previous_scene, robot_id=current_id, host_all_scenes=(host_all_mode == 'on' and current_id == 'openarm_v2'))
             executor = make_executor(env)
             env.step_observer = observe_step
             publish(force=True)
@@ -303,7 +319,7 @@ def main() -> None:
         scene_has_tasks = False
         env.step_observer = observe_step
         env.planning_pulse=should_stop
-        env.step(200)
+        env.step(60)
         remember_selection(robot_id)
         last_publish = 0.
         publish('robot_ready', force=True, status='EXECUTING', detail=None)
@@ -386,7 +402,7 @@ def main() -> None:
                             break
                         publish('scene_preparing', force=True, status='PREPARING_SCENE',
                                 detail=f'Resampling: an object was out of reach (attempt {attempts})')
-                    env.step(200)
+                    env.step(20 if getattr(env, '_active_wine', False) else 60)
                     # `verification` is what the API record keeps, so the layout decision travels there.
                     body['verification'] = {**(body.get('verification') or {}), 'goal_type': 'scene_reset',
                                             'randomization': env.spawn_validation.get('randomization'),
@@ -449,7 +465,7 @@ def main() -> None:
                         env.reset(randomize=True,seed=command.get('seed'),shuffle_sides=command.get('shuffle_sides',True))
                         executor.reset_context()
                         scene_has_tasks = False
-                        env.step(200)
+                        env.step(20 if getattr(env, '_active_wine', False) else 60)
                     if command.get('ollama_model'):
                         planner.set_local_model(command['ollama_model'])
                     publish('planning', force=True, status='PLANNING')
