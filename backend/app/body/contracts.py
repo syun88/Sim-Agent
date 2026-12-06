@@ -37,6 +37,7 @@ class SafetyConstraints:
     joint_limit_margin_rad: float = 0.02
     preserve_stationary: bool = True
     max_disturbance_m: float = 0.005
+    careful: bool = False
 
 
 @dataclass(frozen=True)
@@ -46,6 +47,7 @@ class PlaceConstraint:
     target: str
     relation: Literal["in", "on", "left_of", "right_of", "front_of", "behind", "near"] = "in"
     distance_cm: float | None = None
+    keep_holding: bool = False
     freedom: PoseFreedom = field(default_factory=lambda: PoseFreedom(free_z_rot=True, symmetric_faces=4))
 
 
@@ -76,7 +78,7 @@ class PourConstraint:
 class BodyGoal:
     """A high-level Brain goal handed to the Body executor."""
 
-    kind: Literal["place", "hold", "release", "pour", "move_relative", "safe_retreat", "handover"]
+    kind: Literal["place", "hold", "release", "pour", "move_relative", "approach", "safe_retreat", "handover"]
     obj: str | None = None
     target: str | None = None
     arm: str | None = None
@@ -90,5 +92,8 @@ class BodyGoal:
     safety: SafetyConstraints = field(default_factory=SafetyConstraints)
     action_index: int | None = None
     upright_return: bool = True
+    speed: Literal["slow", "normal", "fast"] = "normal"
+    careful: bool = False
+    keep_holding: bool = False
     pour_style: Literal["slow", "normal", "fast"] = "normal"
     pour_all: bool = False

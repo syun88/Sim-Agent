@@ -72,6 +72,7 @@ class BodyExecutor:
     def __init__(self, env, controller):
         self.env = env
         self.controller = controller
+        self._speed_scale: float = 1.0
 
     def _require_hold(self, arm: str, obj: str) -> None:
         from backend.app.skills.robot_skills import SkillError
@@ -132,6 +133,7 @@ class BodyExecutor:
             return None
         pos_end, rot_end = _end_pose_for_route(self.env, arm, route[-1])
         dur = _route_duration(route) if duration is None else duration
+        eff_speed = float(np.clip(trajectory_speed * self._speed_scale, 0.35, 1.35))
         res = self.controller.move_to_site(
             arm,
             pos_end,
@@ -139,7 +141,7 @@ class BodyExecutor:
             planned_joints=route,
             duration=dur,
             scale_speed=True,
-            trajectory_speed=trajectory_speed,
+            trajectory_speed=eff_speed,
             phase=phase,
             on_sample=on_sample,
         )
@@ -1606,70 +1608,90 @@ class BodyExecutor:
     def run_goals(self, goals: list[BodyGoal], *, emit=None, should_stop=None) -> list[dict]:
         """Execute a sequence of Brain BodyGoals using the 4 Body primitives."""
         records: list[dict] = []
+        speed_scales = {"slow": 0.65, "normal": 1.0, "fast": 1.28}
         for idx, goal in enumerate(goals):
             if should_stop and should_stop():
                 break
             started = time.perf_counter()
-            if goal.kind == "place":
-                res = self._execute_place_goal(goal)
-                skill_name = "move_to_target"
-            elif goal.kind == "pour":
-                res = self._execute_pour_goal(goal)
-                skill_name = "pour_liquid"
-            elif goal.kind == "handover":
-                holder = self._owner_of(goal.obj)
-                rec = goal.receiver
-                if holder is not None:
-                    arm = holder
-                    rec = rec or ("right" if arm == "left" else "left")
-                else:
-                    arm = goal.arm or self._choose_arm_for_object(goal.obj)
-                    if rec is None:
-                        rec = "right" if arm == "left" else "left"
-                    elif rec == arm:
-                        arm = "right" if rec == "left" else "left"
-                if holder == rec:
-                    res = {"arm": rec, "receiver": rec, "object": goal.obj, "already_held": True}
-                else:
-                    if holder is None:
-                        self.engage_contact(arm, goal.obj, goal.freedom, goal.safety)
-                    res = self.transport_constrained(
-                        arm, goal.obj, TransferConstraint(receiver=rec, freedom=goal.freedom), goal.safety
+            prev_scale = self._speed_scale
+            scale = speed_scales.get(goal.speed, 1.0)
+            if goal.careful or goal.safety.careful:
+                scale = min(scale, 0.78)
+            self._speed_scale = scale
+            try:
+                if goal.kind == "place":
+                    res = self._execute_place_goal(goal)
+                    skill_name = "move_to_target"
+                elif goal.kind == "pour":
+                    res = self._execute_pour_goal(goal)
+                    skill_name = "pour_liquid"
+                elif goal.kind == "move_relative":
+                    res = self._execute_move_relative_goal(goal)
+                    skill_name = "move_relative"
+                elif goal.kind == "approach":
+                    res = self._execute_approach_goal(goal)
+                    skill_name = "approach_object"
+                elif goal.kind == "handover":
+                    holder = self._owner_of(goal.obj)
+                    rec = goal.receiver
+                    if holder is not None:
+                        arm = holder
+                        rec = rec or ("right" if arm == "left" else "left")
+                    else:
+                        arm = goal.arm or self._choose_arm_for_object(goal.obj)
+                        if rec is None:
+                            rec = "right" if arm == "left" else "left"
+                        elif rec == arm:
+                            arm = "right" if rec == "left" else "left"
+                    if holder == rec:
+                        res = {"arm": rec, "receiver": rec, "object": goal.obj, "already_held": True}
+                    else:
+                        if holder is None:
+                            self.engage_contact(arm, goal.obj, goal.freedom, goal.safety)
+                        res = self.transport_constrained(
+                            arm, goal.obj, TransferConstraint(receiver=rec, freedom=goal.freedom), goal.safety
+                        )
+                    skill_name = "handover_object"
+                elif goal.kind == "hold":
+                    holder = self._owner_of(goal.obj)
+                    arm = goal.arm or holder or self._choose_arm_for_object(goal.obj)
+                    if holder == arm:
+                        res = {"arm": arm, "object": goal.obj, "already_held": True}
+                    elif holder is not None and holder != arm:
+                        res = self.transport_constrained(
+                            holder, goal.obj, TransferConstraint(receiver=arm, freedom=goal.freedom), goal.safety
+                        )
+                    else:
+                        res = self.engage_contact(arm, goal.obj, goal.freedom, goal.safety)
+                    skill_name = "grasp_object"
+                elif goal.kind == "release":
+                    obj = goal.obj
+                    arm = goal.arm or (self._owner_of(obj) if obj else None)
+                    if arm is None:
+                        for side in ("left", "right"):
+                            held = self.held_object(side)
+                            if held is not None:
+                                arm = side
+                                obj = obj or held
+                                break
+                    arm = arm or "left"
+                    obj = obj or self.held_object(arm)
+                    res = self.release_contact(arm, obj, safety=goal.safety)
+                    res = {"arm": arm, "object": obj, **res}
+                    skill_name = "release_object"
+                elif goal.kind == "safe_retreat":
+                    target_arms = (goal.arm,) if goal.arm in {"left", "right"} else None
+                    res = self.safe_retreat_empty_arms(
+                        arms=target_arms,
+                        min_clearance_m=max(0.040, goal.safety.min_obstacle_clearance_m),
+                        target_clearance_m=0.015,
+                        prefer_home=True,
                     )
-                skill_name = "handover_object"
-            elif goal.kind == "hold":
-                holder = self._owner_of(goal.obj)
-                arm = goal.arm or holder or self._choose_arm_for_object(goal.obj)
-                if holder == arm:
-                    res = {"arm": arm, "object": goal.obj, "already_held": True}
-                elif holder is not None and holder != arm:
-                    res = self.transport_constrained(
-                        holder, goal.obj, TransferConstraint(receiver=arm, freedom=goal.freedom), goal.safety
-                    )
+                    skill_name = "park_empty_arm"
                 else:
-                    res = self.engage_contact(arm, goal.obj, goal.freedom, goal.safety)
-                skill_name = "grasp_object"
-            elif goal.kind == "release":
-                obj = goal.obj
-                arm = goal.arm or (self._owner_of(obj) if obj else None)
-                if arm is None:
-                    for side in ("left", "right"):
-                        held = self.held_object(side)
-                        if held is not None:
-                            arm = side
-                            obj = obj or held
-                            break
-                arm = arm or "left"
-                obj = obj or self.held_object(arm)
-                res = self.release_contact(arm, obj, safety=goal.safety)
-                res = {"arm": arm, "object": obj, **res}
-                skill_name = "release_object"
-            elif goal.kind == "safe_retreat":
-                target_arms = (goal.arm,) if goal.arm in {"left", "right"} else None
-                res = self.safe_retreat_empty_arms(arms=target_arms, target_clearance_m=0.015, prefer_home=True)
-                skill_name = "park_empty_arm"
-            else:
-                raise ValueError(f"Unsupported BodyGoal kind: {goal.kind}")
+                    raise ValueError(f"Unsupported BodyGoal kind: {goal.kind}")
+            finally:
+                self._speed_scale = prev_scale
 
             records.append(
                 {
@@ -1785,6 +1807,14 @@ class BodyExecutor:
             PlaceConstraint(target=target, relation=goal.relation, distance_cm=goal.distance_cm, freedom=goal.freedom),
             goal.safety,
         )
+        if goal.keep_holding:
+            return {
+                **placed,
+                "arm": holder,
+                "handover": handover_info,
+                "released": False,
+                "kept_holding": True,
+            }
         released = self.release_contact(holder, obj, safety=goal.safety)
         return {
             **placed,
@@ -1792,6 +1822,101 @@ class BodyExecutor:
             "handover": handover_info,
             "released": released,
         }
+
+    def _execute_move_relative_goal(self, goal: BodyGoal) -> dict:
+        from backend.app.skills.robot_skills import SkillError
+
+        vectors = {
+            "up": np.array([0.0, 0.0, 1.0]),
+            "down": np.array([0.0, 0.0, -1.0]),
+            "left": np.array([0.0, 1.0, 0.0]),
+            "right": np.array([0.0, -1.0, 0.0]),
+            "forward": np.array([1.0, 0.0, 0.0]),
+            "back": np.array([-1.0, 0.0, 0.0]),
+        }
+        direction = (goal.direction or "").strip().lower()
+        if direction not in vectors:
+            raise SkillError("INVALID_PLAN", f"Unknown move direction: {goal.direction!r}")
+        dist_m = float(goal.distance_cm or 10.0) / 100.0
+        arm = goal.arm or (self._owner_of(goal.obj) if goal.obj else None)
+        if arm is None:
+            arm = next((s for s in ("left", "right") if self.held_object(s)), "left")
+        held = self.held_object(arm)
+        q_now = np.asarray(self.env.arm_qpos(arm), float)
+        ee_now, rot_now = self.env.ee_pose(arm)
+        target_ee = ee_now + vectors[direction] * dist_m
+        sol = solve_minimal_ik(
+            self.env,
+            self.controller,
+            arm,
+            target_ee,
+            rot_now,
+            q_now=q_now,
+            free_z_rot=False,
+            limit_margin=goal.safety.joint_limit_margin_rad,
+        )
+        if sol is None:
+            sol = solve_minimal_ik(
+                self.env,
+                self.controller,
+                arm,
+                target_ee,
+                rot_now,
+                q_now=q_now,
+                free_z_rot=True,
+                limit_margin=0.0,
+            )
+        if sol is None:
+            raise SkillError("IK_FAILURE", f"Relative move {direction} {dist_m*100:.1f} cm unreachable for {arm}")
+        on_sample = (lambda: self._require_hold(arm, held)) if held else None
+        if held:
+            self._move_joint_route(arm, [q_now, sol.q], phase=f"move_{direction}", on_sample=on_sample)
+        else:
+            with self._idle_fluid_guard():
+                self.transit(arm, sol.q, allowed_objects=set(), safety=goal.safety, phase=f"move_{direction}")
+        ee_after, _ = self.env.ee_pose(arm)
+        return {
+            "arm": arm,
+            "direction": direction,
+            "distance_cm": dist_m * 100.0,
+            "achieved_displacement_m": float(np.dot(ee_after - ee_now, vectors[direction])),
+            "held_object": held,
+        }
+
+    def _execute_approach_goal(self, goal: BodyGoal) -> dict:
+        from backend.app.skills.robot_skills import SkillError
+
+        obj = goal.obj
+        if not obj:
+            raise SkillError("INVALID_PLAN", "Approach goal requires an object")
+        arm = goal.arm or self._choose_arm_for_object(obj)
+        if self.held_object(arm):
+            raise SkillError("HAND_OCCUPIED", f"{arm} hand must be empty before approach")
+        obj_pos, _ = self.env.object_pose(obj)
+        q_now = np.asarray(self.env.arm_qpos(arm), float)
+        best = None
+        for yaw_deg in (0.0, 15.0, -15.0, 30.0, -30.0, 45.0, -45.0):
+            rot = _grasp_rotation_for_yaw(yaw_deg, tilt_deg=10.0)
+            finger_dir = rot @ np.array([0.0, 0.0, -1.0])
+            standoff_pos = (obj_pos - rot @ FINGERTIP_MIDPOINT[arm]) - 0.075 * finger_dir
+            sol = solve_minimal_ik(
+                self.env, self.controller, arm, standoff_pos, rot, q_now=q_now, free_z_rot=False,
+                limit_margin=goal.safety.joint_limit_margin_rad,
+            )
+            if sol is None:
+                continue
+            route, gap = plan_minimal_transit(
+                self.env, self.controller, arm, sol.q, q_start=q_now, allowed_objects=set(),
+                min_clearance_m=goal.safety.min_obstacle_clearance_m,
+            )
+            if route is not None:
+                best = (route, gap)
+                break
+        if best is None:
+            raise SkillError("APPROACH_PATH_UNAVAILABLE", f"No collision-clear approach route for {arm} -> {obj}")
+        with self._idle_fluid_guard():
+            self._move_joint_route(arm, best[0], phase="approach")
+        return {"arm": arm, "object": obj, "clearance_m": best[1]}
 
     def _execute_pour_goal(self, goal: BodyGoal) -> dict:
         obj = goal.obj or "wine_bottle"
@@ -1833,7 +1958,7 @@ class BodyExecutor:
                 max_spill_ml=goal.max_spill_ml,
                 upright_return=goal.upright_return,
                 return_position=return_position,
-                pour_style=goal.pour_style,
+                pour_style=goal.speed if goal.speed != "normal" else goal.pour_style,
                 pour_all=goal.pour_all,
             ),
             goal.safety,

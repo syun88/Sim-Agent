@@ -32,11 +32,14 @@ class TaskAction(BaseModel):
     target: str | None = None
     relation: Literal["on", "left_of", "right_of", "front_of", "behind", "near"] | None = None
     direction: Literal["up", "down", "left", "right", "forward", "back"] | None = None
-    distance_cm: float | None = Field(default=None, ge=1, le=30)
+    distance_cm: float | None = Field(default=None, ge=1, le=45)
     height_cm: float | None = Field(default=None, ge=1, le=10)
     volume_ml: float | None = Field(default=None, ge=2, le=130)
-    pour_style: Literal["slow", "normal", "fast"] | None = None
+    # Universal Brain -> Body intent modifiers applicable across all manipulation ops.
+    speed: Literal["slow", "normal", "fast"] | None = None
+    careful: bool | None = None
     keep_holding: bool | None = None
+    pour_style: Literal["slow", "normal", "fast"] | None = None
     pour_all: bool | None = None
     # The throw's own design, decided by the planner instead of by a constant in the skill: how far the
     # arm travels before release, and how fast the object leaves it. The engine still measures the
@@ -66,6 +69,8 @@ class TaskAction(BaseModel):
                 values[field] = values.pop(alias)
             elif alias in values:
                 values.pop(alias, None)
+        if values.get('pour_style') and not values.get('speed'):
+            values['speed'] = values['pour_style']
         return values
 
     @field_validator('distance_cm', 'height_cm', 'stroke_cm', 'release_speed_m_s', 'volume_ml',
@@ -84,7 +89,7 @@ class TaskAction(BaseModel):
             number = float(value)
         except (TypeError, ValueError):
             return None
-        low, high = {'distance_cm': (1., 30.), 'height_cm': (1., 10.), 'stroke_cm': (2., 30.),
+        low, high = {'distance_cm': (1., 45.), 'height_cm': (1., 10.), 'stroke_cm': (2., 30.),
                      'release_speed_m_s': (.2, 3.), 'volume_ml': (2., 130.)}[info.field_name]
         return number if low <= number <= high else None
 
@@ -406,13 +411,14 @@ def compile_program(
         elif action.op == "place":
             if obj == "wine_bottle":
                 if (action.target is None and canonical and canonical[-1].op == "pour"
-                        and canonical[-1].object == obj):
+                        and canonical[-1].object == obj and not canonical[-1].keep_holding):
                     # Pour is an atomic serve-and-return skill. A following
                     # unspecified 'put the bottle back' is already fulfilled.
                     assumptions.append(f"Action {index + 1}: bottle return is included in the preceding pour")
                     canonical.append(action)
                     continue
-                raise GroundingError("Use pour for the bottle; it includes returning it upright to its starting place")
+                if action.target == "wine_glass":
+                    raise GroundingError("Use pour to put wine into the glass, not place the bottle inside the glass")
             target = action.target or f"{arm}_side"
             if target in {"there", "そこ", "same_target"}:
                 target = discourse.get("last_target")
@@ -421,8 +427,10 @@ def compile_program(
             if action.relation:
                 if target not in objects or target == obj:
                     raise GroundingError("Relative placement needs a different known reference object")
-                if objects[obj].get("type", "cube") != "cube" or objects[target].get("type", "cube") != "cube":
-                    raise GroundingError("Relative placement currently requires two cubes")
+                if action.relation == "on" and (
+                    objects[obj].get("type", "cube") != "cube" or objects[target].get("type", "cube") != "cube"
+                ):
+                    raise GroundingError("Stacking 'on' requires two flat stackable cubes")
                 holder = owner(target)
                 if holder:
                     if holder == arm:
@@ -454,19 +462,24 @@ def compile_program(
             acquire(obj, arm, index)
             movement = ("move_to_object", {"object": obj, "target": target, "relation": action.relation,
                                            "distance_cm": action.distance_cm}) if action.relation else ("move_to_target", {"target": target})
-            for skill, args in (movement, ("release_object", {"object": obj}), ("retreat", {})):
-                emit(skill, arm, index, **args)
-            held[arm] = None
-            # If a subsequent action uses a different arm, park the newly empty arm
-            # to clear the shared workspace and prevent arm-to-arm self-collision.
-            next_action = program.actions[index + 1] if index + 1 < len(program.actions) else None
-            next_arm = ((acquire_arms or {}).get(index + 1)
-                        or (next_action.arm or (auto_arm(next_action.object) if next_action.object in objects else None))) if next_action else None
-            if next_arm and next_arm != arm and held[arm] is None:
-                emit("park_empty_arm", arm, index)
-            checks[obj] = {"type": "relative_placement" if action.relation else "placement", "object": obj, "target": target}
-            if action.relation:
-                checks[obj].update(relation=action.relation, distance_cm=action.distance_cm, arm=arm)
+            if action.keep_holding:
+                emit(movement[0], arm, index, **movement[1])
+                held[arm] = obj
+                checks[obj] = {"type": "holding", "object": obj, "arm": arm}
+            else:
+                for skill, args in (movement, ("release_object", {"object": obj}), ("retreat", {})):
+                    emit(skill, arm, index, **args)
+                held[arm] = None
+                # If a subsequent action uses a different arm, park the newly empty arm
+                # to clear the shared workspace and prevent arm-to-arm self-collision.
+                next_action = program.actions[index + 1] if index + 1 < len(program.actions) else None
+                next_arm = ((acquire_arms or {}).get(index + 1)
+                            or (next_action.arm or (auto_arm(next_action.object) if next_action.object in objects else None))) if next_action else None
+                if next_arm and next_arm != arm and held[arm] is None:
+                    emit("park_empty_arm", arm, index)
+                checks[obj] = {"type": "relative_placement" if action.relation else "placement", "object": obj, "target": target}
+                if action.relation:
+                    checks[obj].update(relation=action.relation, distance_cm=action.distance_cm, arm=arm)
             action.target = target
             if action.relation:
                 ref_pos = objects[target].get("position")

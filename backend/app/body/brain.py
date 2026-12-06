@@ -15,7 +15,7 @@ from backend.app.models.schemas import AgentPlan, PlanStep
 from backend.app.planning.language_fallback import arm_mentions, motion_distance_cm
 from backend.app.planning.task_program import TaskAction, TaskProgram, observed_holds
 
-BODY_SUPPORTED_OPS = frozenset({"pick", "place", "handover", "open", "pour", "home"})
+BODY_SUPPORTED_OPS = frozenset({"pick", "place", "handover", "open", "pour", "home", "move", "approach"})
 
 
 def _has_strict_spill_request(instruction: str) -> bool:
@@ -33,14 +33,27 @@ def _extract_volume_ml(instruction: str) -> float | None:
     return float(match.group(1)) if match else None
 
 
-def _infer_pour_style(instruction: str, explicit: str | None = None) -> str:
-    if explicit in {"slow", "normal", "fast"}:
-        return explicit
-    if re.search(r"ゆっくり|慎重|静かに|丁寧|\bslow(?:ly)?\b|\bgentl[ey]\b|\bcareful(?:ly)?\b", instruction or "", re.I):
+def _infer_speed(instruction: str, explicit: str | None = None, fallback_style: str | None = None) -> str:
+    for val in (explicit, fallback_style):
+        if val in {"slow", "normal", "fast"}:
+            return val
+    if re.search(r"ゆっくり|慎重|静かに|そっと|丁寧|\bslow(?:ly)?\b|\bgentl[ey]\b|\bcareful(?:ly)?\b|\bsoftly\b", instruction or "", re.I):
         return "slow"
-    if re.search(r"勢いよく|速く|早く|さっと|素早く|\bfast\b|\bquick(?:ly)?\b|\bbrisk(?:ly)?\b", instruction or "", re.I):
+    if re.search(r"勢いよく|速く|早く|さっと|素早く|急いで|\bfast\b|\bquick(?:ly)?\b|\bbrisk(?:ly)?\b", instruction or "", re.I):
         return "fast"
     return "normal"
+
+
+def _infer_careful(instruction: str, explicit: bool | None = None) -> bool:
+    if explicit is not None:
+        return bool(explicit)
+    return bool(
+        re.search(
+            r"慎重|そっと|丁寧に|ぶつからない|当てない|こぼさず|静かに|\bcareful(?:ly)?\b|\bgentl[ey]\b|\bavoid\s+(?:hitting|bumping)\b",
+            instruction or "",
+            re.I,
+        )
+    )
 
 
 def _infer_keep_holding(instruction: str, explicit: bool | None = None) -> bool:
@@ -53,6 +66,27 @@ def _infer_pour_all(instruction: str, explicit: bool | None = None) -> bool:
     if explicit is not None:
         return bool(explicit)
     return bool(re.search(r"全部|すべて|全て|残り全部|空になるまで|\b(?:all|everything|empty)\b", instruction or "", re.I))
+
+
+def _safety_for_action(base: SafetyConstraints, careful: bool) -> SafetyConstraints:
+    if not careful:
+        return base
+    return SafetyConstraints(
+        min_obstacle_clearance_m=max(base.min_obstacle_clearance_m, 0.030),
+        target_body_clearance_m=base.target_body_clearance_m,
+        joint_limit_margin_rad=max(base.joint_limit_margin_rad, 0.03),
+        preserve_stationary=base.preserve_stationary,
+        max_disturbance_m=min(base.max_disturbance_m, 0.003),
+        careful=True,
+    )
+
+
+def _freedom_for_object(obj_id: str | None, objs: dict[str, dict]) -> PoseFreedom:
+    info = objs.get(obj_id or "") or {}
+    otype = str(info.get("type") or "")
+    if otype in {"bottle", "glass", "cup", "cylinder"} or (obj_id and ("bottle" in obj_id or "glass" in obj_id)):
+        return PoseFreedom(free_z_rot=True, symmetric_faces=0)
+    return PoseFreedom(free_z_rot=True, symmetric_faces=4)
 
 
 def _available_objects(state: dict) -> dict[str, dict]:
@@ -145,14 +179,54 @@ class Brain:
         actions = list(program.actions or [])
         allow_auto_arms = not bool(explicit_arms)
         i = 0
+        objs_map = _available_objects(state)
         while i < len(actions):
             act = actions[i]
+            act_speed = _infer_speed(instruction, getattr(act, "speed", None), getattr(act, "pour_style", None))
+            act_careful = _infer_careful(instruction, getattr(act, "careful", None))
+            act_safety = _safety_for_action(safety, act_careful)
             if act.op == "home":
                 goals.append(
                     BodyGoal(
                         kind="safe_retreat",
                         arm=None if allow_auto_arms else act.arm,
-                        safety=safety,
+                        safety=act_safety,
+                        speed=act_speed,
+                        careful=act_careful,
+                        action_index=i,
+                    )
+                )
+                i += 1
+                continue
+
+            if act.op == "move":
+                goals.append(
+                    BodyGoal(
+                        kind="move_relative",
+                        obj=act.object,
+                        arm=None if allow_auto_arms else act.arm,
+                        direction=act.direction,
+                        distance_cm=act.distance_cm,
+                        safety=act_safety,
+                        speed=act_speed,
+                        careful=act_careful,
+                        keep_holding=bool(getattr(act, "keep_holding", False)),
+                        action_index=i,
+                    )
+                )
+                i += 1
+                continue
+
+            if act.op == "approach":
+                goals.append(
+                    BodyGoal(
+                        kind="approach",
+                        obj=act.object,
+                        arm=None if allow_auto_arms else act.arm,
+                        freedom=_freedom_for_object(act.object, objs_map),
+                        safety=act_safety,
+                        speed=act_speed,
+                        careful=act_careful,
                         action_index=i,
                     )
                 )
@@ -161,7 +235,6 @@ class Brain:
 
             if act.op == "pour":
                 pour_all = _infer_pour_all(instruction, getattr(act, "pour_all", None))
-                pour_style = _infer_pour_style(instruction, getattr(act, "pour_style", None))
                 keep_holding = _infer_keep_holding(instruction, getattr(act, "keep_holding", None))
                 pour_vol = float(act.volume_ml) if act.volume_ml is not None else recommended_pour_volume_ml(state, instruction)[0]
                 goals.append(
@@ -173,16 +246,13 @@ class Brain:
                         volume_ml=pour_vol,
                         max_spill_ml=0.1,
                         upright_return=not keep_holding,
-                        pour_style=pour_style,
+                        keep_holding=keep_holding,
+                        speed=act_speed,
+                        careful=act_careful,
+                        pour_style=act_speed,
                         pour_all=pour_all,
                         freedom=PoseFreedom(free_z_rot=True, symmetric_faces=0),
-                        safety=SafetyConstraints(
-                            min_obstacle_clearance_m=0.020,
-                            target_body_clearance_m=0.003,
-                            joint_limit_margin_rad=0.02,
-                            preserve_stationary=True,
-                            max_disturbance_m=0.005,
-                        ),
+                        safety=act_safety,
                         action_index=i,
                     )
                 )
@@ -192,9 +262,13 @@ class Brain:
             if act.op == "pick":
                 obj = act.object
                 arm = None if allow_auto_arms else act.arm
+                obj_freedom = _freedom_for_object(obj, objs_map)
                 # Collapse [pick(obj), (handover(obj)?), place(obj, target)] -> single semantic place goal
                 if i + 1 < len(actions) and actions[i + 1].object == obj and actions[i + 1].op == "place":
                     nxt = actions[i + 1]
+                    nxt_speed = _infer_speed(instruction, getattr(nxt, "speed", None) or getattr(act, "speed", None))
+                    nxt_careful = _infer_careful(instruction, getattr(nxt, "careful", None) if getattr(nxt, "careful", None) is not None else getattr(act, "careful", None))
+                    nxt_keep = bool(getattr(nxt, "keep_holding", False))
                     goals.append(
                         BodyGoal(
                             kind="place",
@@ -204,8 +278,11 @@ class Brain:
                             receiver=None if allow_auto_arms else nxt.arm,
                             relation=nxt.relation or "in",
                             distance_cm=nxt.distance_cm,
-                            freedom=PoseFreedom(free_z_rot=True, symmetric_faces=4),
-                            safety=safety,
+                            freedom=obj_freedom,
+                            safety=_safety_for_action(safety, nxt_careful),
+                            speed=nxt_speed,
+                            careful=nxt_careful,
+                            keep_holding=nxt_keep,
                             action_index=i + 1,
                         )
                     )
@@ -220,6 +297,8 @@ class Brain:
                 ):
                     ho = actions[i + 1]
                     pl = actions[i + 2]
+                    pl_speed = _infer_speed(instruction, getattr(pl, "speed", None) or getattr(ho, "speed", None) or getattr(act, "speed", None))
+                    pl_careful = _infer_careful(instruction, getattr(pl, "careful", None))
                     goals.append(
                         BodyGoal(
                             kind="place",
@@ -229,8 +308,11 @@ class Brain:
                             receiver=None if allow_auto_arms else (pl.arm or ho.receiver),
                             relation=pl.relation or "in",
                             distance_cm=pl.distance_cm,
-                            freedom=PoseFreedom(free_z_rot=True, symmetric_faces=4),
-                            safety=safety,
+                            freedom=obj_freedom,
+                            safety=_safety_for_action(safety, pl_careful),
+                            speed=pl_speed,
+                            careful=pl_careful,
+                            keep_holding=bool(getattr(pl, "keep_holding", False)),
                             action_index=i + 2,
                         )
                     )
@@ -239,7 +321,8 @@ class Brain:
                 if i + 1 < len(actions) and actions[i + 1].object == obj and actions[i + 1].op == "pour":
                     pr = actions[i + 1]
                     pour_all = _infer_pour_all(instruction, getattr(pr, "pour_all", None))
-                    pour_style = _infer_pour_style(instruction, getattr(pr, "pour_style", None))
+                    pr_speed = _infer_speed(instruction, getattr(pr, "speed", None), getattr(pr, "pour_style", None))
+                    pr_careful = _infer_careful(instruction, getattr(pr, "careful", None))
                     keep_holding = _infer_keep_holding(instruction, getattr(pr, "keep_holding", None))
                     pour_vol = float(pr.volume_ml) if pr.volume_ml is not None else recommended_pour_volume_ml(state, instruction)[0]
                     goals.append(
@@ -251,10 +334,13 @@ class Brain:
                             volume_ml=pour_vol,
                             max_spill_ml=0.1,
                             upright_return=not keep_holding,
-                            pour_style=pour_style,
+                            keep_holding=keep_holding,
+                            speed=pr_speed,
+                            careful=pr_careful,
+                            pour_style=pr_speed,
                             pour_all=pour_all,
                             freedom=PoseFreedom(free_z_rot=True, symmetric_faces=0),
-                            safety=safety,
+                            safety=_safety_for_action(safety, pr_careful),
                             action_index=i + 1,
                         )
                     )
@@ -262,14 +348,18 @@ class Brain:
                     continue
                 if i + 1 < len(actions) and actions[i + 1].object == obj and actions[i + 1].op == "handover":
                     ho = actions[i + 1]
+                    ho_speed = _infer_speed(instruction, getattr(ho, "speed", None) or getattr(act, "speed", None))
+                    ho_careful = _infer_careful(instruction, getattr(ho, "careful", None))
                     goals.append(
                         BodyGoal(
                             kind="handover",
                             obj=obj,
                             arm=arm or (None if allow_auto_arms else ho.arm),
                             receiver=ho.receiver,
-                            freedom=PoseFreedom(free_z_rot=True, symmetric_faces=4),
-                            safety=safety,
+                            freedom=obj_freedom,
+                            safety=_safety_for_action(safety, ho_careful),
+                            speed=ho_speed,
+                            careful=ho_careful,
                             action_index=i + 1,
                         )
                     )
@@ -280,8 +370,10 @@ class Brain:
                         kind="hold",
                         obj=obj,
                         arm=arm,
-                        freedom=PoseFreedom(free_z_rot=True, symmetric_faces=4),
-                        safety=safety,
+                        freedom=obj_freedom,
+                        safety=act_safety,
+                        speed=act_speed,
+                        careful=act_careful,
                         action_index=i,
                     )
                 )
@@ -294,7 +386,9 @@ class Brain:
                         kind="release",
                         obj=act.object,
                         arm=None if allow_auto_arms else act.arm,
-                        safety=safety,
+                        safety=act_safety,
+                        speed=act_speed,
+                        careful=act_careful,
                         action_index=i,
                     )
                 )
@@ -311,8 +405,11 @@ class Brain:
                         receiver=None if allow_auto_arms else act.arm,
                         relation=act.relation or "in",
                         distance_cm=act.distance_cm,
-                        freedom=PoseFreedom(free_z_rot=True, symmetric_faces=4),
-                        safety=safety,
+                        freedom=_freedom_for_object(act.object, objs_map),
+                        safety=act_safety,
+                        speed=act_speed,
+                        careful=act_careful,
+                        keep_holding=bool(getattr(act, "keep_holding", False)),
                         action_index=i,
                     )
                 )
@@ -326,8 +423,10 @@ class Brain:
                         obj=act.object,
                         arm=act.arm,
                         receiver=act.receiver,
-                        freedom=PoseFreedom(free_z_rot=True, symmetric_faces=4),
-                        safety=safety,
+                        freedom=_freedom_for_object(act.object, objs_map),
+                        safety=act_safety,
+                        speed=act_speed,
+                        careful=act_careful,
                         action_index=i,
                     )
                 )
@@ -355,7 +454,7 @@ class Brain:
             if src and dst:
                 vol = _extract_volume_ml(norm)
                 pour_all = _infer_pour_all(norm)
-                pour_style = _infer_pour_style(norm)
+                pour_style = _infer_speed(norm)
                 keep_holding = _infer_keep_holding(norm)
                 if vol is None:
                     vol, pour_reason = recommended_pour_volume_ml(state, norm)
@@ -446,6 +545,9 @@ class Brain:
                 "max_spill_ml": g.max_spill_ml,
                 "direction": g.direction,
                 "upright_return": g.upright_return,
+                "speed": g.speed,
+                "careful": g.careful,
+                "keep_holding": g.keep_holding,
                 "pour_style": g.pour_style,
                 "pour_all": g.pour_all,
                 "action_index": g.action_index,
@@ -461,6 +563,7 @@ class Brain:
                     "joint_limit_margin_rad": g.safety.joint_limit_margin_rad,
                     "preserve_stationary": g.safety.preserve_stationary,
                     "max_disturbance_m": g.safety.max_disturbance_m,
+                    "careful": g.safety.careful,
                 },
             }
             for g in goals
@@ -486,7 +589,10 @@ class Brain:
                     max_spill_ml=float(s.get("max_spill_ml", 0.1)),
                     direction=s.get("direction"),
                     upright_return=bool(s.get("upright_return", True)),
-                    pour_style=s.get("pour_style") or "normal",
+                    speed=s.get("speed") or s.get("pour_style") or "normal",
+                    careful=bool(s.get("careful", sf.get("careful", False))),
+                    keep_holding=bool(s.get("keep_holding", False)),
+                    pour_style=s.get("pour_style") or s.get("speed") or "normal",
                     pour_all=bool(s.get("pour_all", False)),
                     action_index=s.get("action_index"),
                     freedom=PoseFreedom(
@@ -501,6 +607,7 @@ class Brain:
                         joint_limit_margin_rad=float(sf.get("joint_limit_margin_rad", 0.05)),
                         preserve_stationary=bool(sf.get("preserve_stationary", True)),
                         max_disturbance_m=float(sf.get("max_disturbance_m", 0.005)),
+                        careful=bool(sf.get("careful", s.get("careful", False))),
                     ),
                 )
             )
@@ -538,7 +645,9 @@ class Brain:
                         action_index=act_idx,
                     )
                 )
-                if rel is not None:
+                if goal.keep_holding:
+                    checks.append({"type": "holding", "object": goal.obj, "arm": arm})
+                elif rel is not None:
                     checks.append(
                         {
                             "type": "relative_placement",
@@ -572,10 +681,45 @@ class Brain:
                         "target": goal.target or "wine_glass",
                         "volume_ml": float(goal.volume_ml),
                         "action_index": act_idx,
+                        "upright_return": bool(goal.upright_return),
+                        "arm": arm,
                     }
                 )
                 allowed_motion.add(goal.obj or "wine_bottle")
                 allowed_motion.add(goal.target or "wine_glass")
+            elif goal.kind == "move_relative":
+                arm = goal.arm or _choose_default_arm(goal.obj or "", state)
+                steps.append(
+                    PlanStep(
+                        skill="move_relative",
+                        arm=arm,
+                        object=goal.obj,
+                        direction=goal.direction,
+                        distance_cm=goal.distance_cm,
+                        action_index=act_idx,
+                    )
+                )
+                checks.append(
+                    {
+                        "type": "move",
+                        "arm": arm,
+                        "direction": goal.direction,
+                        "distance_cm": goal.distance_cm,
+                    }
+                )
+                if goal.obj:
+                    allowed_motion.add(goal.obj)
+            elif goal.kind == "approach":
+                arm = goal.arm or _choose_default_arm(goal.obj or "", state)
+                steps.append(
+                    PlanStep(
+                        skill="approach_object",
+                        arm=arm,
+                        object=goal.obj,
+                        action_index=act_idx,
+                    )
+                )
+                checks.append({"type": "approach", "object": goal.obj, "arm": arm})
             elif goal.kind == "handover":
                 arm = goal.arm or _choose_default_arm(goal.obj or "", state)
                 rec = goal.receiver or ("right" if arm == "left" else "left")

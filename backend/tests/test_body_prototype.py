@@ -487,6 +487,72 @@ def test_brain_and_body_support_pour_style_keep_holding_pour_all_and_small_volum
     assert env.pinch_established("wine_bottle", "left") is True
 
 
+def test_universal_brain_body_modifiers_and_ops_work_across_all_actions():
+    from backend.app.body.contracts import BodyGoal
+    from backend.app.planning.task_program import TaskAction, TaskProgram, compile_program
+
+    mixed_state = {
+        "sim_time": 0.0,
+        "objects": [
+            {"id": "red_cube", "type": "cube", "position": [0.46, 0.20, 1.022]},
+            {"id": "blue_cube", "type": "cube", "position": [0.46, -0.20, 1.022]},
+            {"id": "wine_bottle", "type": "bottle", "position": [0.44, 0.29, 1.091]},
+            {"id": "wine_glass", "type": "glass", "position": [0.62, 0.06, 1.006], "graspable": False},
+        ],
+        "targets": [
+            {"id": "blue_zone", "position": [0.46, -0.22, 1.002]},
+            {"id": "green_zone", "position": [0.46, 0.22, 1.002]},
+            {"id": "center", "position": [0.50, 0.0, 1.008]},
+        ],
+        "robot": {
+            "available_arms": ["left", "right"],
+            "left_arm": {"held_object": None},
+            "right_arm": {"held_object": None},
+        },
+    }
+
+    # 1) Universal speed/careful/keep_holding across place, handover, move, approach, and bottle placement
+    prog = TaskProgram(
+        actions=[
+            TaskAction(op="approach", object="red_cube", arm="left", speed="slow", careful=True),
+            TaskAction(op="pick", object="red_cube", arm="left", speed="slow"),
+            TaskAction(op="move", arm="left", direction="up", distance_cm=10.0, speed="slow", careful=True),
+            TaskAction(op="place", object="red_cube", target="wine_glass", relation="left_of", speed="slow", careful=True, keep_holding=True),
+            TaskAction(op="open", object="red_cube", arm="left"),
+            TaskAction(op="place", object="wine_bottle", target="center", arm="left", speed="slow", careful=True),
+        ]
+    )
+    assert Brain.supports_program(prog) is True
+    compiled = compile_program(prog, mixed_state)
+    assert compiled is not None
+    goals = Brain.goals_from_program(prog, mixed_state, instruction="ゆっくり慎重に動かして")
+    assert [g.kind for g in goals] == ["approach", "hold", "move_relative", "place", "release", "place"]
+    assert all(g.speed == "slow" for g in goals)
+    assert goals[0].careful is True and goals[0].safety.min_obstacle_clearance_m >= 0.030
+    assert goals[3].keep_holding is True
+    assert goals[5].freedom.symmetric_faces == 0  # cylindrical wine bottle auto-freedom
+
+    # Round-trip serialize/deserialize preserves all universal modifiers & new goal kinds
+    rt = Brain.deserialize_goals(Brain.serialize_goals(goals))
+    assert [g.kind for g in rt] == [g.kind for g in goals]
+    assert rt[0].careful is True and rt[3].keep_holding is True and rt[2].direction == "up"
+
+    # 2) Execute move_relative & approach & keep_holding place on kinematic mock BodyExecutor
+    env = _KinematicMockEnv(scene_profile="cubes")
+    ctrl = _StubController(env)
+    body = BodyExecutor(env, ctrl)
+    records = body.run_goals([
+        BodyGoal(kind="approach", obj="red_cube", arm="left", speed="slow", careful=True),
+        BodyGoal(kind="hold", obj="red_cube", arm="left", speed="slow"),
+        BodyGoal(kind="move_relative", arm="left", direction="up", distance_cm=8.0, speed="slow", careful=True),
+    ])
+    assert len(records) == 3
+    assert records[0]["skill"] == "approach_object"
+    assert records[2]["skill"] == "move_relative"
+    assert records[2]["achieved_displacement_m"] == pytest.approx(0.08, abs=0.015)
+    assert env.pinch_established("red_cube", "left") is True
+
+
 def test_brain_collapses_pick_handover_place_with_free_z_rot():
     state = {
         "objects": [
