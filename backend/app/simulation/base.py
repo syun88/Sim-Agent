@@ -75,6 +75,11 @@ class SimulationBackend(ABC):
     def timestep(self) -> float:
         """Simulation timestep in seconds."""
 
+    @property
+    def sim_time(self) -> float:
+        """Current simulation time in seconds."""
+        return float(self.frame().sim_time)
+
     @abstractmethod
     def reset(self, randomize: bool = False, object_positions: dict[str, np.ndarray] | None = None,
               seed: int | None = None,shuffle_sides: bool = True) -> None:
@@ -97,6 +102,11 @@ class SimulationBackend(ABC):
     def frame(self) -> Frame:
         """Serialize the engine state for the planner."""
 
+    @property
+    def object_names(self) -> tuple[str, ...]:
+        """Names of active scene objects without full frame serialization."""
+        return tuple(self.frame().objects)
+
     @abstractmethod
     def render(self, width: int = 720, height: int = 480) -> np.ndarray | None:
         """Render the scene, or return None when the engine cannot render here."""
@@ -108,6 +118,15 @@ class SimulationBackend(ABC):
     def object_bounds(self, name: str) -> np.ndarray:
         """Observed world collision bounds, [minimum, maximum], in metres."""
         raise NotImplementedError
+
+    def object_footprint(self, name: str) -> np.ndarray:
+        """World XY collision projection; the default is a conservative AABB enclosure."""
+        from backend.app.skills.placement_geometry import box_footprint
+        return box_footprint(self.object_bounds(name))
+
+    def placement_region(self, name: str) -> dict:
+        """Unbounded table point goals retain their existing centre-distance contract."""
+        return {'kind': 'point', 'centre': self.zone_position(name).tolist(), 'tolerance_m': .04}
 
     @abstractmethod
     def zone_position(self, name: str) -> np.ndarray:
@@ -178,6 +197,28 @@ class SimulationBackend(ABC):
 
     def arm_velocity_limits(self, side: str) -> np.ndarray | None:
         """Optional source velocity caps for a generated URDF motion profile."""
+        return None
+
+    def plan_arm_pose(self, side: str, position: np.ndarray, rotation: np.ndarray | None = None,
+                      *, q_init: np.ndarray | None = None) -> dict | None:
+        """Plan a joint vector that reaches this pose, or ``None`` when this robot cannot plan one.
+
+        A skill that plans a pose - a throw's wind-up search and its launch stroke are the two - asks
+        here instead of assuming a shape of its own, because the two kinds of robot answer it with
+        different machinery: an imported package through the planner that reads its URDF profile, the
+        builtin official cell through its own kinematics. The result carries ``success``, ``q_rad``
+        (continuous with ``q_init`` where the joints can wrap), and the errors that justify the verdict.
+        """
+        return None
+
+    def launch_calibration(self) -> tuple[tuple[float, float], ...] | None:
+        """The launch strokes this arm was measured to throw with, as (stroke_m, exit_speed_m_s).
+
+        A throw's design assumes the arm tracks the commanded stroke; where it does not, the exit speed is a
+        property of the arm and its jaws rather than of the design, and the only honest way to know it is to
+        have measured it. ``None`` means no measurement is recorded for this robot, and callers keep their
+        own ordering.
+        """
         return None
 
     @abstractmethod

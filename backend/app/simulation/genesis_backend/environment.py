@@ -28,6 +28,7 @@ from __future__ import annotations
 import importlib.util
 import os
 import threading
+import time
 
 import numpy as np
 
@@ -37,6 +38,7 @@ from backend.app.simulation.openarm_v2.definition import (
     EE_LINKS,
     EE_SITES,
     GRIPPER_JOINTS,
+    LAUNCH_STROKES_MEASURED,
     OBJECTS,
     SPAWN_ARM_QPOS,
     ZONES,
@@ -61,6 +63,12 @@ NATIVE_CAMERA_POSITION = (0.78, 0.0, 1.70)
 NATIVE_CAMERA_LOOKAT = (0.30, 0.0, 1.13)
 #: Steps between two gravity-torque refreshes of the feed-forward (see `apply_gravity_compensation`).
 GRAVITY_TORQUE_REFRESH_STEPS = 5
+
+
+def _viewer_run_in_thread():
+    """Whether Genesis should serve the interactive viewer from a background thread."""
+    override = os.getenv("OPENARM_VIEWER_MAIN_THREAD", "0")
+    return False if override not in ("0", "", "false") else None
 
 
 def simulation_speed_from_environment() -> float:
@@ -95,6 +103,15 @@ def _ensure_genesis_init(prefer_gpu: bool):
             gs.destroy()
             _INITIALISED = False
         if not _INITIALISED:
+            if prefer_gpu:
+                # A ROCm build of torch needs guarded device lookups and a ctypes EGL platform before Genesis can build.
+                from backend.app.simulation import amd_compat
+                compat = amd_compat.apply()
+                if compat.get('applied'):
+                    print(f'AMD compatibility applied: {compat}', flush=True)
+                    egl = amd_compat.install_ctypes_egl_platform()
+                    if egl.get('installed'):
+                        print(f'AMD EGL platform installed: {egl}', flush=True)
             gs.init(backend=gs.gpu if prefer_gpu else gs.cpu, precision="32", logging_level="error")
             _INITIALISED = True
     return gs
@@ -128,12 +145,16 @@ class _OfficialModelMetadata:
 
         self._mujoco = mujoco
         self.model = mujoco.MjModel.from_xml_string(xml)
+        self._site_frame_cache: dict[str, tuple[str, np.ndarray, np.ndarray]] = {}
 
     def _obj_id(self, kind, name: str) -> int:
         return int(self._mujoco.mj_name2id(self.model, kind, name))
 
     def site_frame(self, site_name: str) -> tuple[str, np.ndarray, np.ndarray]:
         """Parent link name and the site's pose inside that link."""
+        cached = self._site_frame_cache.get(site_name)
+        if cached is not None:
+            return cached
         mujoco = self._mujoco
         site = self._obj_id(mujoco.mjtObj.mjOBJ_SITE, site_name)
         if site < 0:
@@ -142,11 +163,13 @@ class _OfficialModelMetadata:
         body_name = mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_BODY, body)
         if body_name is None:
             raise ValueError(f"OpenArm v2 model site {site_name!r} has no named parent body")
-        return (
-            body_name,
-            self.model.site_pos[site].astype(float).copy(),
-            self.model.site_quat[site].astype(float).copy(),
-        )
+        pos = self.model.site_pos[site].astype(float).copy()
+        quat = self.model.site_quat[site].astype(float).copy()
+        pos.setflags(write=False)
+        quat.setflags(write=False)
+        entry = (body_name, pos, quat)
+        self._site_frame_cache[site_name] = entry
+        return entry
 
     def joint_of_actuator(self, index: int) -> str:
         mujoco = self._mujoco
@@ -236,6 +259,7 @@ class GenesisOpenArmV2Environment(SimulationBackend):
         camera_resolution: tuple[int, int] = CAMERA_RESOLUTION,
         show_viewer: bool = False,
         scene_profile: str = "cubes",
+        host_all_scenes: bool = False,
     ):
         self.simulation_speed = simulation_speed_from_environment()
         if not genesis_available():
@@ -244,15 +268,23 @@ class GenesisOpenArmV2Environment(SimulationBackend):
             )
         self._gs = _ensure_genesis_init(prefer_gpu)
         self.compute_backend = self._gs.backend.name
-        if scene_profile not in {"cubes", "wine"}:
-            raise ValueError("Unknown scene profile")
+        from backend.app.simulation import scenes as scene_registry
+        scene_registry.check(scene_profile)
         self.scene_profile = scene_profile
+        self._host_all_scenes = bool(host_all_scenes)
         self._wine = None
         self._xml = resolved_scene_xml()
-        self._cube_names = tuple(OBJECTS) if scene_profile == "cubes" else ()
-        if scene_profile == "wine":
-            # Keep the official robot/cell attachment intact. Each task profile
-            # carries only its workpieces, rather than unused free cube joints.
+        # A scene says what it needs; the builder follows that instead of a hard-coded pair of names, so
+        # `mixed` (cubes and vessels together) needs no new branch here.
+        needs = scene_registry.needs(scene_profile)
+        self._active_cubes = 'cubes' in needs
+        self._active_wine = 'wine' in needs
+        build_cubes = self._active_cubes or self._host_all_scenes
+        build_wine = self._active_wine or self._host_all_scenes
+        self._cube_names = tuple(OBJECTS) if build_cubes else ()
+        if not build_cubes:
+            # Keep the official robot/cell attachment intact. A scene without cubes carries only its
+            # workpieces, rather than unused free cube joints.
             import xml.etree.ElementTree as ET
             root = ET.fromstring(self._xml)
             world = root.find("worldbody")
@@ -263,30 +295,86 @@ class GenesisOpenArmV2Environment(SimulationBackend):
         self._meta = _OfficialModelMetadata(self._xml)
         self._scene_xml = genesis_scene_xml(self._xml, self._meta)
         fluid_options = {}
-        if scene_profile == "wine":
+        raw_fluid = scene_registry.fluid(scene_profile)
+        if not isinstance(raw_fluid, dict) and build_wine:
+            raw_fluid = scene_registry.fluid('wine')
+        fluid_settings = raw_fluid if isinstance(raw_fluid, dict) else {}
+        sdf_settings = (
+            scene_registry.sdf('wine')
+            if (self._host_all_scenes and not self._active_wine)
+            else scene_registry.sdf(scene_profile)
+        )
+        if self._host_all_scenes and scene_profile == 'mixed':
+            # Unified GUI host uses the leak-free 0.7 mm wine coupling SDF for both wine and mixed.
+            sdf_settings = scene_registry.sdf('wine')
+        particle_size = fluid_dt = fluid_substeps = None
+        if build_wine:
             from backend.app.simulation.genesis_backend.wine import (
-                PARTICLE_SIZE, LIQUID_MU, WINE_DT, WINE_SUBSTEPS, PRESSURE_SOLVER, HASH_GRID_SIZE, validate_fluid_timestep,
+                PARTICLE_SIZE, LIQUID_MU, LIQUID_XSPH, WINE_DT, WINE_SUBSTEPS, WINE_RIGID_EVERY,
+                PRESSURE_SOLVER, HASH_GRID_SIZE, validate_fluid_timestep,
             )
-            validate_fluid_timestep(PARTICLE_SIZE, LIQUID_MU, WINE_DT / WINE_SUBSTEPS)
+            # The scene declares what its fluid costs; measured 2026-11-10, the engine defaults advanced 7.9 ms
+            # of simulated time per wall second, which made the scene unusable in practice.
+            particle_size = (
+                float(os.environ["OPENARM_WINE_PARTICLE_MM"]) / 1000.
+                if "OPENARM_WINE_PARTICLE_MM" in os.environ
+                else float(fluid_settings.get('particle_mm', PARTICLE_SIZE * 1000.)) / 1000.
+            )
+            fluid_dt = (
+                float(os.environ["OPENARM_WINE_DT_MS"]) / 1000.
+                if "OPENARM_WINE_DT_MS" in os.environ
+                else float(fluid_settings.get('dt_ms', WINE_DT * 1000.)) / 1000.
+            )
+            fluid_substeps = (
+                int(os.environ["OPENARM_WINE_SUBSTEPS"])
+                if "OPENARM_WINE_SUBSTEPS" in os.environ
+                else int(fluid_settings.get('substeps', WINE_SUBSTEPS))
+            )
+            fluid_mu = (
+                float(os.environ["OPENARM_WINE_MU"])
+                if "OPENARM_WINE_MU" in os.environ
+                else float(fluid_settings.get('mu', LIQUID_MU))
+            )
+            fluid_xsph = (
+                float(os.environ["OPENARM_WINE_XSPH"])
+                if "OPENARM_WINE_XSPH" in os.environ
+                else float(fluid_settings.get('xsph', LIQUID_XSPH))
+            )
+            fluid_rigid_every = (
+                int(os.environ["OPENARM_WINE_RIGID_EVERY"])
+                if "OPENARM_WINE_RIGID_EVERY" in os.environ
+                else int(fluid_settings.get('rigid_every', WINE_RIGID_EVERY))
+            )
+            validate_fluid_timestep(particle_size, fluid_mu, fluid_dt / max(1, fluid_substeps))
             fluid_options["sph_options"] = self._gs.options.SPHOptions(
-                particle_size=PARTICLE_SIZE, pressure_solver=PRESSURE_SOLVER, hash_grid_res=HASH_GRID_SIZE,
+                particle_size=particle_size, pressure_solver=PRESSURE_SOLVER, hash_grid_res=HASH_GRID_SIZE,
                 lower_bound=(.05, -.55, .80), upper_bound=(.9, .55, 1.75))
         self._scene = self._gs.Scene(
-            sim_options=self._gs.options.SimOptions(dt=WINE_DT if scene_profile == "wine" else .001,
-                                                  substeps=WINE_SUBSTEPS if scene_profile == "wine" else 1),
+            sim_options=self._gs.options.SimOptions(dt=fluid_dt if build_wine else .001,
+                                                  substeps=fluid_substeps if build_wine else 1),
+            vis_options=self._gs.options.VisOptions(
+                # Shadow maps double pure-Python pyrender draw time (holding render_lock + GIL).
+                # Disable by default for smooth 60 FPS interaction; set OPENARM_VIEWER_SHADOWS=1 to enable.
+                shadow=os.getenv("OPENARM_VIEWER_SHADOWS", "0").strip() == "1",
+                particle_size_scale=0.88,
+            ),
             # The default viewer looks at the opaque front of the official cell.
             # Place the camera inside the cell so both hands and cubes stay visible.
             viewer_options=self._gs.options.ViewerOptions(
                 res=(1100, 760),
                 realtime_factor=self.simulation_speed,
-                camera_pos=(.78, 0., 1.75) if scene_profile == "wine" else NATIVE_CAMERA_POSITION,
-                camera_lookat=(.40, .07, 1.13) if scene_profile == "wine" else NATIVE_CAMERA_LOOKAT,
-                camera_fov=72. if scene_profile == "wine" else 65.,
+                # Genesis runs the viewer in a background thread on Linux by default. Measured 2026-11-10: under
+                # Xwayland that thread blocks forever in pyglet's `XlibWindow._map`, so the window never appears
+                # and the build never finishes. `OPENARM_VIEWER_MAIN_THREAD=1` builds it on the main thread instead.
+                run_in_thread=_viewer_run_in_thread(),
+                camera_pos=(.78, 0., 1.75) if self._active_wine else NATIVE_CAMERA_POSITION,
+                camera_lookat=(.40, .07, 1.13) if self._active_wine else NATIVE_CAMERA_LOOKAT,
+                camera_fov=72. if self._active_wine else 65.,
             ),
             rigid_options=self._gs.options.RigidOptions(
                 constraint_solver=self._gs.constraint_solver.Newton,
-                contact_resolution=self._gs.contact_resolution.convex if scene_profile == "wine" else None,
-                impratio=10. if scene_profile == "wine" else None,
+                contact_resolution=self._gs.contact_resolution.convex if build_wine else None,
+                impratio=10. if build_wine else None,
                 friction_cone=self._gs.friction_cone.elliptic,
                 enable_torsional_friction=True,
                 enable_rolling_friction=True,
@@ -299,22 +387,74 @@ class GenesisOpenArmV2Environment(SimulationBackend):
             show_viewer=show_viewer,
             **fluid_options,
         )
-        material = self._gs.materials.Rigid(needs_coup=False) if scene_profile == "wine" else None
+        material = self._gs.materials.Rigid(needs_coup=False) if build_wine else None
         self._entity = self._scene.add_entity(self._gs.morphs.MJCF(file=self._scene_xml), material=material)
-        if scene_profile == "wine":
+        self._zone_visuals: dict[str, tuple[object, tuple[float, float, float]]] = {}
+        if build_cubes:
+            from backend.app.simulation.openarm_v2.scene import zone_site_spec
+            # Genesis ignores MJCF <site> elements, so mirror each circular zone site as a visual-only,
+            # non-colliding disc driven from the same XML coordinates/radius/RGBA.
+            for zone_name in ZONES:
+                spec = zone_site_spec(zone_name)
+                if spec is None:
+                    continue
+                marker = self._scene.add_entity(
+                    self._gs.morphs.Cylinder(
+                        pos=spec["pos"],
+                        radius=spec["radius"],
+                        height=spec["height"],
+                        fixed=True,
+                        collision=False,
+                        visualization=True,
+                    ),
+                    surface=self._gs.surfaces.Default(color=spec["rgba"], roughness=0.8),
+                    material=material,
+                )
+                self._zone_visuals[zone_name] = (marker, spec["pos"])
+        if build_wine:
             from backend.app.simulation.genesis_backend.wine import WineWorld
             # Same tabletop height, also a collision boundary for spilled particles.
             self._scene.add_entity(self._gs.morphs.MJCF(file='''<mujoco><worldbody>
                 <geom type="plane" size="1 1 .01" pos="0 0 1.006" contype="1073741824" conaffinity="0"/>
                 </worldbody></mujoco>''', visualization=False))
-            self._wine = WineWorld(self._scene, self._gs, async_surface=show_viewer)
-        self._camera = self._scene.add_camera(
-            res=camera_resolution,
-            pos=free_camera_position(),
-            lookat=list(CAMERA_LOOKAT),
-            fov=CAMERA_FOV,
-            GUI=False,
-        )
+            if self._host_all_scenes or build_cubes:
+                # Off-cell shelf at y=3.0m, z=-1.05m so parked cubes/vessels rest motionless out of sight.
+                self._scene.add_entity(self._gs.morphs.MJCF(file='''<mujoco><worldbody>
+                    <geom type="box" size="1.5 1.5 .05" pos="0.5 3.0 -1.05" contype="1" conaffinity="1"/>
+                    </worldbody></mujoco>''', visualization=False),
+                    material=self._gs.materials.Rigid(needs_coup=False))
+            self._wine = WineWorld(
+                self._scene, self._gs, async_surface=show_viewer,
+                sdf=sdf_settings,
+                fluid={
+                    **fluid_settings,
+                    'particle_mm': particle_size * 1000.,
+                    'dt_ms': fluid_dt * 1000.,
+                    'substeps': fluid_substeps,
+                    'mu': fluid_mu,
+                    'xsph': fluid_xsph,
+                    'rigid_every': fluid_rigid_every,
+                },
+            )
+        # The offscreen camera is only needed when running without the native viewer (e.g. headless renders/tests).
+        # Skipping it in native viewer mode avoids extra EGL/FBO allocation and per-step camera updates.
+        if show_viewer and os.getenv("OPENARM_OFFSCREEN_CAMERA", "0") != "1":
+            self._camera = None
+            self.render_error = None
+        else:
+            try:
+                self._camera = self._scene.add_camera(
+                    res=camera_resolution,
+                    pos=free_camera_position(),
+                    lookat=list(CAMERA_LOOKAT),
+                    fov=CAMERA_FOV,
+                    GUI=False,
+                )
+                self.render_error = None
+            except Exception as error:
+                self._camera = None
+                self.render_error = f'{type(error).__name__}: {str(error)[:200]}'
+                print(f'No camera for this scene (rendering disabled): {self.render_error}', flush=True)
         self._scene.build()
         self._index()
         if self._wine:
@@ -364,11 +504,10 @@ class GenesisOpenArmV2Environment(SimulationBackend):
             name: entity.get_link(name)
             for name in (*self._cube_names, *EE_LINKS.values(), *self._site_parents())
         }
-        self._objects = self._cube_names
         if self._wine:
             self._links.update({"wine_bottle": self._wine.bottle.get_link("wine_bottle"),
                                 "wine_glass": self._wine.glass.get_link("wine_glass")})
-            self._objects += ("wine_bottle", "wine_glass")
+        self._update_active_objects()
         self._dofs = {
             side: np.array([entity.get_joint(name).dofs_idx_local[0] for name in ARM_JOINTS[side]])
             for side in ARM_JOINTS
@@ -407,10 +546,63 @@ class GenesisOpenArmV2Environment(SimulationBackend):
         self._gravity = self._scene.rigid_solver.get_gravity().cpu().numpy().astype(float).reshape(3)
         self._gravity_kinematics = OfficialGravityKinematics(self._meta.model)
         self._sim_step = 0
+        self._state_epoch = 0
+        self._last_vis_update = 0.0
+        self._cached_qpos_epoch = -1
+        self._cached_qpos = None
+        self._base_keyframe_qpos = self._meta.keyframe_qpos
         self._gravity_torque_at_step = -GRAVITY_TORQUE_REFRESH_STEPS
         self._gravity_torque_values = {side: np.zeros(7) for side in ARM_JOINTS}
         self._gravity_bias_at_step = -GRAVITY_TORQUE_REFRESH_STEPS
         self._motion_response_speed = 1.
+
+    def _update_active_objects(self) -> None:
+        objects = list(self._cube_names if self._active_cubes else ())
+        if self._wine and self._active_wine:
+            objects.extend(("wine_bottle", "wine_glass"))
+        self._objects = tuple(objects)
+
+    def supports_scene_switch(self, profile: str) -> bool:
+        """Whether switching to `profile` only requires placing/parking pre-built objects."""
+        from backend.app.simulation import scenes as scene_registry
+        if not scene_registry.is_valid(profile):
+            return False
+        needs = scene_registry.needs(profile)
+        if 'cubes' in needs and not self._cube_names:
+            return False
+        if 'wine' in needs and self._wine is None:
+            return False
+        return True
+
+    def switch_scene(
+        self,
+        profile: str,
+        *,
+        randomize: bool = False,
+        seed: int | None = None,
+        shuffle_sides: bool = True,
+    ) -> None:
+        """Switch active scene objects in-place without rebuilding Genesis."""
+        from backend.app.simulation import scenes as scene_registry
+        scene_registry.check(profile)
+        if not self.supports_scene_switch(profile):
+            raise ValueError(f"Scene {profile!r} requires entities not built in this Genesis world")
+        needs = scene_registry.needs(profile)
+        self.scene_profile = profile
+        self._active_cubes = 'cubes' in needs
+        self._active_wine = 'wine' in needs
+        self._update_active_objects()
+        self.reset(randomize=randomize, seed=seed, shuffle_sides=shuffle_sides)
+        scene = getattr(self, '_scene', None)
+        viewer = getattr(scene, 'viewer', None) if scene is not None else None
+        if viewer is not None and hasattr(viewer, 'set_camera_pose'):
+            try:
+                if viewer.is_alive():
+                    pos = (.78, 0., 1.75) if self._active_wine else NATIVE_CAMERA_POSITION
+                    lookat = (.40, .07, 1.13) if self._active_wine else NATIVE_CAMERA_LOOKAT
+                    viewer.set_camera_pose(pos=pos, lookat=lookat)
+            except Exception:
+                pass
 
     def _arm_descendants(self, side: str) -> list:
         """Every link carried by one arm, including the gripper, in link order."""
@@ -451,6 +643,14 @@ class GenesisOpenArmV2Environment(SimulationBackend):
     def timestep(self) -> float:
         return float(self._scene.dt)
 
+    @property
+    def sim_time(self) -> float:
+        return float(self._scene.sim.cur_t)
+
+    @property
+    def object_names(self) -> tuple[str, ...]:
+        return tuple(self._objects)
+
     def _spawn_qpos(self) -> np.ndarray:
         """Full qpos of the documented spawn pose: the official keyframe with the arm joints fixed.
 
@@ -466,6 +666,7 @@ class GenesisOpenArmV2Environment(SimulationBackend):
         object_positions: dict[str, np.ndarray] | None = None,
         seed: int | None = None,
         shuffle_sides: bool = True,
+        fill_ml: float | None = None,
     ) -> None:
         """Restore the initial scene.
 
@@ -474,6 +675,7 @@ class GenesisOpenArmV2Environment(SimulationBackend):
         never write an object pose.
         """
         self._sim_step = 0
+        self._state_epoch += 1
         self._gravity_torque_at_step = -GRAVITY_TORQUE_REFRESH_STEPS
         self._gravity_bias_at_step = -GRAVITY_TORQUE_REFRESH_STEPS
         entity = self._entity
@@ -485,10 +687,11 @@ class GenesisOpenArmV2Environment(SimulationBackend):
         # must not publish the previous layout's seed as the current admission.
         self.spawn_validation={'objects':{}}
         random_report=None
-        if randomize and self._cube_names:
+        if randomize and self._active_cubes and self._cube_names:
             from backend.app.simulation.openarm_v2.spawn import random_spawn_layout
             placements,random_report=random_spawn_layout(self,seed=seed,shuffle_sides=shuffle_sides)
-        else:placements=initial_object_positions() if self._cube_names else {}
+        else:
+            placements = initial_object_positions() if (self._active_cubes and self._cube_names) else {}
         if object_positions:
             placements = {
                 **placements,
@@ -497,14 +700,26 @@ class GenesisOpenArmV2Environment(SimulationBackend):
         from backend.app.simulation.openarm_v2.spawn import validate_spawn_positions
         self.spawn_validation = validate_spawn_positions(self, placements)
         if random_report:self.spawn_validation['randomization']=random_report['randomization']
-        if self._wine:
+        if self._wine and self._active_wine:
             from backend.app.simulation.genesis_backend.wine import BOTTLE_START
             self.spawn_validation['objects'].update(validate_spawn_positions(self, {'wine_bottle': BOTTLE_START})['objects'])
         for name, position in placements.items():
             qpos = np.array([*position, 1.0, 0.0, 0.0, 0.0], dtype=np.float32)
             entity.set_qpos(qpos, self._object_qs[name] + np.arange(7), zero_velocity=True)
+        if not self._active_cubes:
+            for idx, name in enumerate(self._cube_names):
+                parked = np.array([0.30 + idx * 0.12, 3.0, -0.975, 1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+                entity.set_qpos(parked, self._object_qs[name] + np.arange(7), zero_velocity=True)
+        for idx, (zone_name, (marker, default_pos)) in enumerate(getattr(self, "_zone_visuals", {}).items()):
+            target_pos = default_pos if self._active_cubes else (0.30 + idx * 0.15, 3.0, -1.0)
+            marker.set_pos(np.asarray(target_pos, dtype=np.float32))
         if self._wine:
-            self._wine.reset()
+            if self._active_wine:
+                self._scene.sim._rigid_only = False
+                self._wine.reset(fill_ml=fill_ml)
+            else:
+                self._wine.park()
+                self._scene.sim._rigid_only = True
         self.refresh()
 
     def step(self, steps: int = 1) -> None:
@@ -515,6 +730,7 @@ class GenesisOpenArmV2Environment(SimulationBackend):
                     self.apply_gravity_compensation(side)
             self._scene.step()
             self._sim_step += 1
+            self._state_epoch += 1
             if self.step_observer is not None:
                 self.step_observer()
 
@@ -532,18 +748,19 @@ class GenesisOpenArmV2Environment(SimulationBackend):
 
     def frame(self) -> Frame:
         entity = self._entity
+        wine_active = bool(self._wine and self._active_wine)
         return Frame(
             sim_time=float(self._scene.sim.cur_t),
             qpos=entity.get_qpos().cpu().numpy().astype(float).tolist(),
             objects={name: self._link_pose(name)[0].tolist() for name in self._objects},
-            zones={name: self.zone_position(name).tolist() for name in (*ZONES, *(("wine_glass",) if self._wine else ()))},
+            zones={name: self.zone_position(name).tolist() for name in (*ZONES, *(("wine_glass",) if wine_active else ()))},
             ee={side: self.ee_pose(side)[0].tolist() for side in EE_LINKS},
             grippers={
                 side: float(entity.get_dofs_position(np.array([dof])).cpu().numpy()[0])
                 for side, dof in self._gripper_dofs.items()
             },
             contacts=self.contact_names(),
-            fluid=self._wine.measure() if self._wine else None,
+            fluid=self._wine.measure() if wine_active else None,
             scene_profile=self.scene_profile,
         )
 
@@ -563,10 +780,34 @@ class GenesisOpenArmV2Environment(SimulationBackend):
         return self._link_pose(name)
 
     def object_bounds(self, name: str) -> np.ndarray:
+        if name in ZONES or name not in self._links:
+            # Zone site parents are indexed links too, but have no collision geometry. Prefer the
+            # model's site extent even when that parent is present; its AABB raises for missing geometry.
+            from backend.app.simulation.openarm_v2.scene import zone_site_radius
+            radius = zone_site_radius(name)
+            if radius is None:
+                raise KeyError(name)
+            centre = self.zone_position(name)
+            half = np.array([radius, radius, .001])
+            return np.stack([centre - half, centre + half])
         return self._links[name].get_AABB().cpu().numpy().astype(float).reshape(2, 3)
 
+    def object_footprint(self, name: str) -> np.ndarray:
+        """Actual collision vertices, including the observed object's orientation, projected onto the desk."""
+        vertices = self._links[name].get_verts().cpu().numpy().astype(float).reshape(-1, 3)
+        return vertices[:, :2]
+
+    def placement_region(self, name: str) -> dict:
+        if name in ZONES:
+            from backend.app.simulation.openarm_v2.scene import zone_site_radius
+            radius = zone_site_radius(name)
+            if radius is None:
+                raise ValueError(f'Unmeasured zone radius: {name}')
+            return {'kind': 'circle', 'centre': self.zone_position(name).tolist(), 'radius_m': radius}
+        return super().placement_region(name)
+
     def zone_position(self, name: str) -> np.ndarray:
-        if name == "wine_glass" and self._wine:
+        if name == "wine_glass" and self._wine and self._active_wine:
             return self._wine.pose(self._wine.glass)[0] + [0., 0., .143]
         from backend.app.planning.task_program import TABLE_TARGETS
         if name in TABLE_TARGETS:
@@ -574,7 +815,7 @@ class GenesisOpenArmV2Environment(SimulationBackend):
         return self._site_pose(f"{name}_site")[0]
 
     def fluid_state(self) -> dict:
-        if self._wine is None:
+        if self._wine is None or not self._active_wine:
             raise ValueError("Wine scene is required")
         return self._wine.measure()
 
@@ -678,11 +919,30 @@ class GenesisOpenArmV2Environment(SimulationBackend):
     def arm_kinematics(self, side: str) -> OfficialArmKinematics:
         return OfficialArmKinematics(self._meta.model, self._observed_model_qpos(), side)
 
+    def plan_arm_pose(self, side: str, position, rotation=None, *, q_init=None) -> dict:
+        """Plan a pose with the cell's own solve.
+
+        The policy and the measurements behind it - an under-actuated arm is not asked for an attitude,
+        the home posture is retried, other basins are searched - live in ``pose_planning.plan_pose``,
+        which ``OpenArmV2Controller.solve_ik`` also plans through, so the cell answers "can this arm
+        reach this pose" in one place rather than two.
+        """
+        from backend.app.simulation.openarm_v2.pose_planning import plan_pose
+        return plan_pose(self, side, position, rotation, q_init=q_init, planner_grade=True)
+
+    def launch_calibration(self):
+        """The launch strokes this cell was measured to throw with (see ``definition``)."""
+        return LAUNCH_STROKES_MEASURED
+
     def _observed_model_qpos(self) -> np.ndarray:
-        qpos = self._meta.keyframe_qpos
+        if self._cached_qpos_epoch == self._state_epoch and self._cached_qpos is not None:
+            return self._cached_qpos.copy()
+        qpos = self._base_keyframe_qpos.copy()
         observed = self._entity.get_qpos().cpu().numpy()
         qpos[self._kinematic_qpos_indices] = observed[self._genesis_qpos_indices]
-        return qpos
+        self._cached_qpos = qpos
+        self._cached_qpos_epoch = self._state_epoch
+        return qpos.copy()
 
     def set_arm_qpos(self, side: str, targets: np.ndarray) -> None:
         limits = self.arm_limits(side)
@@ -690,6 +950,7 @@ class GenesisOpenArmV2Environment(SimulationBackend):
         self._entity.set_dofs_position(
             values.astype(np.float32), self._dofs[side], zero_velocity=False
         )
+        self._state_epoch += 1
 
     def arm_limits(self, side: str) -> np.ndarray:
         return self._arm_limits[side].copy()
@@ -699,6 +960,7 @@ class GenesisOpenArmV2Environment(SimulationBackend):
 
     def refresh(self) -> None:
         self._scene.rigid_solver.update_forward_pos()
+        self._state_epoch += 1
 
     def ee_pose(self, side: str) -> tuple[np.ndarray, np.ndarray]:
         return self._site_pose(EE_SITES[side])

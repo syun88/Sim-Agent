@@ -13,8 +13,17 @@ import math
 from backend.app.models.schemas import AgentPlan, PlanStep
 from backend.app.planning.task_program import (
     GroundingError, TABLE_TARGETS, TaskAction, TaskGoal, TaskProgram,
-    compile_program, observed_holds,
+    check_container_fit, compile_program, observed_holds,
 )
+
+
+def arm_can_reach(arm: str, position: list[float] | tuple[float, ...]) -> bool:
+    """Conservative reachability screening for OpenArm table workspace."""
+    if arm == 'right' and position[1] > 0.22:
+        return False
+    if arm == 'left' and position[1] < -0.22:
+        return False
+    return True
 
 
 def action_key(action: TaskAction) -> tuple:
@@ -28,8 +37,8 @@ def _relative_position(obj, reference, relation, distance_cm=None, arm='left'):
         return None
     position = list(reference['position'])
     bottom = obj['position'][2] - a[0][2]
-    if relation == 'on':
-        position[2] = b[1][2] + bottom
+    if relation in {'on', 'in'}:
+        position[2] = b[1][2] + bottom + (.012 if relation == 'in' else 0.)
     else:
         directions = {'left_of': (0, 1), 'right_of': (0, -1), 'front_of': (1, 0),
                       'behind': (-1, 0), 'near': (0, 1 if arm == 'left' else -1)}
@@ -56,10 +65,18 @@ def goal_holds(goal: TaskGoal, state: dict) -> bool:
     if goal.type == 'placement':
         targets = {**TABLE_TARGETS, **{x['id']: x['position'] for x in state['targets']}}
         target = targets[goal.target]
-        return math.dist(obj['position'][:2], target[:2]) <= .04 and abs(obj['position'][2]-target[2]) <= .05
+        from backend.app.skills.placement_geometry import measure_snapshot
+        return (measure_snapshot(state, goal.object, goal.target)['contained'] is True
+                and abs(obj['position'][2]-target[2]) <= .05)
     reference = objects[goal.target]
     if goal.target in observed_holds(state).values() or reference.get('linear_speed_m_s', 0.) >= .02:
         return False
+    if goal.relation == 'in':
+        a, b = obj.get('bounds'), reference.get('bounds')
+        if a is None or b is None:
+            return False
+        return (math.dist(obj['position'][:2], reference['position'][:2]) <= .020
+                and a[0][2] < b[1][2] - .005 and a[0][2] >= b[0][2] - .005)
     if goal.relation == 'on':
         a, b = obj.get('bounds'), reference.get('bounds')
         if a is None or b is None or goal.target not in obj.get('touching', []):
@@ -86,8 +103,8 @@ class GoalDomain:
         self.index = {name: i for i, name in enumerate(self.names)}
         self.goals = {}
         for goal in program.goals:
-            if goal.object not in self.objects or not goal.object.endswith('_cube'):
-                raise GroundingError('Goal search currently requires known rigid cubes')
+            if goal.object not in self.objects or not self.objects[goal.object].get('graspable', True):
+                raise GroundingError(f'Goal search requires a graspable observed object (got {goal.object})')
             if goal.object in self.goals and goal != self.goals[goal.object]:
                 raise GroundingError(f'Conflicting final goals for {goal.object}')
             self.goals[goal.object] = goal
@@ -100,16 +117,32 @@ class GoalDomain:
         for goal in self.goals.values():
             if goal.type == 'holding' and goal.arm not in self.arms:
                 raise GroundingError(f'ROBOT_CAPABILITY: no detected gripper for {goal.arm}')
-            if goal.type == 'placement' and goal.target not in self.targets:
-                raise GroundingError(f'Unknown placement target: {goal.target}')
-            if goal.type == 'relative_placement' and (goal.target not in self.objects or not goal.target.endswith('_cube') or goal.target == goal.object):
-                raise GroundingError('Relative goal needs a different known reference cube')
+            if goal.type == 'placement':
+                if goal.target in self.objects and self.objects[goal.target].get('type') in {'glass', 'cup'}:
+                    if goal.object == 'wine_bottle':
+                        raise GroundingError('Use pour to put wine into the glass, not place the bottle inside the glass')
+                    fits, fit_err = check_container_fit(self.objects[goal.object], self.objects[goal.target])
+                    if not fits:
+                        raise GroundingError(fit_err)
+                elif goal.target not in self.targets:
+                    raise GroundingError(f'Unknown placement target: {goal.target}')
+            if goal.type == 'relative_placement':
+                if goal.target not in self.objects or goal.target == goal.object:
+                    raise GroundingError('Relative goal needs a different known reference object')
+                if goal.relation == 'in':
+                    if goal.object == 'wine_bottle':
+                        raise GroundingError('Use pour to put wine into the glass, not place the bottle inside the glass')
+                    fits, fit_err = check_container_fit(self.objects[goal.object], self.objects[goal.target])
+                    if not fits:
+                        raise GroundingError(fit_err)
         requested = [g.arm for g in self.goals.values() if g.type == 'holding']
         if len(requested) != len(set(requested)):
             raise GroundingError('Two final objects cannot occupy one hand')
         if any(name not in self.objects for name in program.keep_in_place):
             raise GroundingError('Unknown keep_in_place object')
-        self.movable = set(self.goals)-set(program.keep_in_place)
+        reference_targets = {g.target for g in self.goals.values()
+                             if g.type == 'relative_placement' and g.target in self.objects}
+        self.movable = (set(self.goals) | reference_targets) - set(program.keep_in_place)
         initial = {x['id']: x for x in (initial_state or state)['objects']}
         self.protected = {name: initial[name]['position'] for name in self.names if name not in self.movable}
         self.assert_preserved(state)
@@ -213,12 +246,12 @@ class GoalDomain:
                 preferred = self.objects[name].get('admitted_grasp_arm') if loc[0] == 'initial' else None
                 preferred = preferred or ('left' if position[1] >= 0 else 'right')
                 for arm in self.arms:
-                    if arm not in occupied:
+                    if arm not in occupied and arm_can_reach(arm, position):
                         cost = 1. + (0. if arm == preferred else 4.)
                         yield TaskAction(op='pick', object=name, arm=arm), changed(name, ('held', arm), touched=[arm]), cost
                 continue
             arm = loc[1]
-            if self.enabled('handover_object'):
+            if self.enabled('handover_object') and name != 'wine_bottle':
                 for receiver in self.arms:
                     if receiver != arm and receiver not in occupied and receiver in ready:
                         yield TaskAction(op='handover', object=name, arm=arm, receiver=receiver), changed(name, ('held', receiver), touched=[arm, receiver]), 2.5
@@ -227,21 +260,23 @@ class GoalDomain:
             # Table regions serve as buffers, including when both hands are full.
             for target in sorted(self.targets):
                 point = self.targets[target]
-                if not self._buffer_clear(node, name, point):
+                if not self._buffer_clear(node, name, point) or not arm_can_reach(arm, point):
                     continue
                 action = TaskAction(op='place', object=name, arm=arm, target=target)
                 preferred = 'left' if point[1] >= 0 else 'right'
                 cross = 3. if abs(point[1]) > .12 and preferred != arm else 0.
                 yield action, changed(name, ('zone', target), touched=[arm]), 2.5+cross+math.dist(self._position(node, name)[:2], point[:2])
-            goal = self.goals[name]
-            if (goal.type == 'relative_placement' and self.enabled('move_to_object')
+            goal = self.goals.get(name)
+            if (goal and goal.type == 'relative_placement' and self.enabled('move_to_object')
                     and node[self.index[goal.target]][0] != 'held'
                     and (goal.relation != 'on' or self._clear(node, goal.target))):
-                action = TaskAction(op='place', object=name, arm=arm, target=goal.target,
-                                    relation=goal.relation, distance_cm=goal.distance_cm)
-                reference = self.objects[goal.target]
-                preferred = reference.get('admitted_grasp_arm') or ('left' if self._position(node, goal.target)[1] >= 0 else 'right')
-                yield action, changed(name, self.desired(goal), touched=[arm]), 1.5+(3. if preferred != arm else 0.)
+                target_pos = self._position(node, goal.target)
+                if arm_can_reach(arm, target_pos):
+                    action = TaskAction(op='place', object=name, arm=arm, target=goal.target,
+                                        relation=goal.relation, distance_cm=goal.distance_cm)
+                    reference = self.objects[goal.target]
+                    preferred = reference.get('admitted_grasp_arm') or ('left' if target_pos[1] >= 0 else 'right')
+                    yield action, changed(name, self.desired(goal), touched=[arm]), 1.5+(3. if preferred != arm else 0.)
 
 
 def compile_goal_program(program: TaskProgram, state: dict, *, initial_state=None,

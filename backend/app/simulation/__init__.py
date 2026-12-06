@@ -29,10 +29,22 @@ def prefer_gpu_from_environment() -> bool:
     return os.getenv(GPU_ENVIRONMENT_VARIABLE, "0").strip() == "1"
 
 
-def create_backend(scene_profile: str | None = None, *, robot_id: str = "openarm_v2") -> SimulationBackend:
+def create_backend(
+    scene_profile: str | None = None,
+    *,
+    robot_id: str = "openarm_v2",
+    host_all_scenes: bool = False,
+) -> SimulationBackend:
     """Create the simulation backend."""
     profile = scene_profile or os.getenv("OPENARM_SCENE", "cubes")
     gpu = prefer_gpu_from_environment()
+    if gpu:
+        # Before anything imports torch/Genesis: a ROCm torch shadows the system libdrm_amdgpu and takes Mesa's EGL
+        # down with it (measured 2026-11-10). Doing this here means no launcher wrapper is needed.
+        from backend.app.simulation import amd_compat
+        preloaded = amd_compat.preload_system_libdrm()
+        if preloaded.get('preloaded'):
+            print(f"AMD GPU: preloaded {preloaded['library']}", flush=True)
     if robot_id != "openarm_v2":
         if profile == "wine":
             # Pouring used to be refused outright for imported robots. The wine world is engine-generic; what it needs
@@ -53,9 +65,14 @@ def create_backend(scene_profile: str | None = None, *, robot_id: str = "openarm
                                       prefer_gpu=gpu, scene_profile=profile)
     if profile == "wine" and GPU_ENVIRONMENT_VARIABLE not in os.environ:
         import torch
-        gpu = torch.backends.mps.is_available() or torch.cuda.is_available()
+        # Single-env wine (B=1, 1,232 SPH particles) is faster on CPU than ROCm GPU dispatch latency;
+        # auto-select GPU only for Apple Silicon MPS or NVIDIA CUDA, and honor GENESIS_USE_GPU=1 for ROCm.
+        is_rocm = bool(getattr(torch.version, "hip", None))
+        gpu = torch.backends.mps.is_available() or (torch.cuda.is_available() and not is_rocm)
+    kwargs = {"host_all_scenes": True} if host_all_scenes else {}
     return GenesisOpenArmV2Environment(
         prefer_gpu=gpu,
         show_viewer=os.getenv("GENESIS_SHOW_VIEWER", "") == "1",
         scene_profile=profile,
+        **kwargs,
     )

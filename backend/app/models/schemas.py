@@ -25,15 +25,16 @@ class PlanStep(BaseModel):
     arm: ArmName = "left"
     object: str | None = None
     target: str | None = None
-    relation: Literal["on", "left_of", "right_of", "front_of", "behind", "near"] | None = None
+    relation: Literal["on", "in", "left_of", "right_of", "front_of", "behind", "near"] | None = None
     fault_offset: float | None = None
     direction: MoveDirection | None = None
     distance_cm: float | None = Field(default=None, gt=0, le=30)
     receiver: ArmName | None = None
     action_index: int | None = None
     grasp_offset_x: float = Field(default=0., ge=-.02, le=.02)
+    exclude_meetings: list[str] = Field(default_factory=list)
     height_cm: float | None = Field(default=None, ge=1, le=10)
-    volume_ml: float | None = Field(default=None, ge=5, le=35)
+    volume_ml: float | None = Field(default=None, ge=5, le=130)
     stroke_cm: float | None = Field(default=None, ge=2, le=30)
     release_speed_m_s: float | None = Field(default=None, ge=.2, le=3.)
     flight_time_s: float | None = Field(default=None, ge=.10, le=1.0)

@@ -9,12 +9,15 @@ import numpy as np
 
 from backend.app.models.schemas import AgentPlan
 from backend.app.planning.language_fallback import VERBS, arm_mentions, motion_distance_cm, named_objects, parse_fallback
+from backend.app.planning.references import allowed_category_objects
 from backend.app.planning.task_program import ActionProposal, GroundingError, InstructionMeaning, TABLE_TARGETS, TaskProgram, compile_program
-from backend.app.planning.spatial_language import validate_instruction_relations, placement_references, preservation_spans, strip_preservation
+from backend.app.planning.spatial_language import validate_instruction_relations, placement_references, preservation_spans, strip_preservation, resolve_relative_pronouns
 from backend.app.planning.goal_language import holding_conditions, relative_conditions, unsupported_group_request
 from backend.app.planning.language_schema import meaning_schema
 from backend.app.planning.preparation import compile_prepared_program
-from backend.app.agent.scene_reasoning import SceneReferenceError, bind_scene_references
+from backend.app.agent.scene_reasoning import SceneReferenceError
+from backend.app.planning.grounding import ground
+from backend.app.planning.policy_provider import policy_backend_from_env
 
 
 class PlannerProviderError(Exception):
@@ -65,15 +68,41 @@ def missing_obligations(instruction: str, plan) -> list[str]:
     return [skill for skill, pattern in _OBLIGATIONS if pattern.search(instruction) and skill not in skills]
 
 
+def grounded_recovery_reason(decision: str, failure: dict, raw_reason: str | None = None) -> str:
+    category = failure.get('category') or 'TASK_FAILURE'
+    explanations = {
+        'resume': f'{category}の後、成立済みの配置・保持を維持し、残りの未完了手順を継続します。',
+        'recover_in_place': f'{category}を受け、接触のない空の腕を退避・初期化し、同じ配置から再計画します。',
+        'alternate_arm': f'{category}のため、未指定だった把持手をもう一方の利用可能な腕に切り替えて再試行します。',
+        'replan': f'{category}の測定値に基づき、新しい動作計画を作成して再試行します。',
+        'reset_and_retry': f'{category}により机上での継続が困難なため、シーンを初期化して再試行します。',
+    }
+    base = explanations.get(decision, f'{category}から復旧します。')
+    if raw_reason and isinstance(raw_reason, str):
+        cleaned = raw_reason.strip()
+        unsupported = ('握力', '力不足', '壊れ', '故障', 'カメラ', '見えない', '滑り落ちた', '重すぎ', 'パワー')
+        if not any(w in cleaned for w in unsupported) and len(cleaned) < 100:
+            return f"{base} ({cleaned})"
+    return base
+
+
 def compact_scene(state: dict) -> dict:
     """The part of a world state a planner needs: what exists, where it is, what the hands hold, what the
     robot can do. Everything else is evidence for verification, not context for choosing a skill."""
     def r3(values):
         return [round(float(v), 3) for v in (values or [])]
 
+    def _size_mm(obj):
+        bounds = obj.get('bounds')
+        if bounds is not None and len(bounds) == 2:
+            return [round(abs(float(bounds[1][i]) - float(bounds[0][i])) * 1000) for i in range(3)]
+        return None
+
     objects = [{k: value for k, value in {
         'id': obj.get('id'), 'type': obj.get('type'), 'color': obj.get('color'),
-        'position': r3(obj.get('position')), 'graspable': obj.get('graspable', True),
+        'position': r3(obj.get('position')), 'size_mm': _size_mm(obj),
+        'opening_mm': 38 if (obj.get('id') == 'wine_glass' or obj.get('type') == 'glass') else None,
+        'graspable': obj.get('graspable', True),
         'held_by': obj.get('held_by') or [], 'admitted_grasp_arm': obj.get('admitted_grasp_arm'),
     }.items() if value is not None} for obj in (state.get('objects') or [])]
     robot = state.get('robot') or {}
@@ -88,7 +117,7 @@ def compact_scene(state: dict) -> dict:
         'workspace': {'table_height_m': (state.get('workspace') or {}).get('table_height_m')},
         'grasp_mode': state.get('grasp_mode'),
     }
-    for key in ('fluid', 'discourse'):
+    for key in ('fluid', 'discourse', 'support_relations'):
         if state.get(key):
             compact[key] = state[key]
     return {key: value for key, value in compact.items() if value not in (None, [], {})}
@@ -116,7 +145,7 @@ class AgentPlanner:
         self.api_key = _credential("AI_AND_API_KEY")
         self.base_url = _credential("AI_AND_BASE_URL")
         self.model = _credential("AI_AND_MODEL")
-        self.local_model = os.getenv("OPENARM_OLLAMA_MODEL", "qwen3-vl:4b").strip()
+        self.local_model = os.getenv("OPENARM_OLLAMA_MODEL", "qwen3.5:4b").strip()
         self.local_enabled = os.getenv("OPENARM_LOCAL_PLANNER", "").lower() in {"1", "true", "yes"} and bool(self.local_model)
         self.enabled = bool(self.api_key and self.base_url and self.model) or self.local_enabled
         self.exact_grammar_fast_path = os.getenv("OPENARM_FAST_LANGUAGE", "0").strip() == "1"
@@ -127,7 +156,22 @@ class AgentPlanner:
         self.shadow_mode = os.getenv("OPENARM_SHADOW_PLAN", "0").strip() == "1"
         self._repair_feedback: str | None = None
         self._ollama_raw_chatml: bool | None = None
+        self._ollama_supports_thinking: bool | None = None
         self._interpret_meaning = False
+
+    def set_local_model(self, model_name: str, *, enable: bool = True) -> None:
+        cleaned = (model_name or "").strip()
+        if not cleaned:
+            return
+        if cleaned != self.local_model:
+            self.local_model = cleaned
+            self._ollama_raw_chatml = None
+            self._ollama_supports_thinking = None
+        if enable:
+            self.local_enabled = True
+            self.enabled = True
+            if os.getenv("OPENARM_CAPABILITY_MODE", "").strip() != "0":
+                self.capability_mode = True
 
     @property
     def configured_provider(self) -> str:
@@ -143,6 +187,26 @@ class AgentPlanner:
         return json.loads(match.group())
 
     def _ai_plan(self, instruction: str, state: dict, memory: list[dict]) -> dict:
+        # What exists is read from the scene, with the catalog as the vocabulary: a new object needs a
+        # catalog entry, not another sentence in this prompt.
+        from backend.app.planning import catalog as scene_catalog
+        vocabulary = scene_catalog.load()
+        observed = [item.get('id') for item in (state or {}).get('objects', []) if item.get('id')]
+        if not observed:
+            observed = [entry.id for entry in vocabulary.objects]
+        # Same wording the model has always been given (absent objects stay qualified as "when present"), but
+        # built from the catalog: adding a cup does not require editing this sentence.
+        absent = [entry.id for entry in vocabulary.objects if entry.id not in observed]
+        from backend.app.planning import task_templates
+        # Only offer a procedure when the instruction hints at one: the prompt for every other request stays
+        # byte-identical, which is what keeps the model's established behaviour (and its tests) stable.
+        entries = task_templates.load()
+        hinted = task_templates.phrase_hint(instruction, entries)
+        templates_line = task_templates.prompt_line({name: entries[name] for name in hinted}) if hinted else ''
+        objects = ', '.join(entry.id for entry in vocabulary.objects if entry.id in observed)
+        if absent:
+            objects += ', and when present ' + ', '.join(absent)
+        zones = vocabulary.prompt_zones()
         system = (
             "Translate informal Japanese, English or mixed language into an ordered task program for the robot in world_state. "
             "Return one JSON envelope with mode, items, assumptions and error. Never return separate actions/goals arrays or keep_in_place. "
@@ -152,8 +216,12 @@ class AgentPlanner:
             "Emit only the operations this instruction asks for; do not add a handover or a second pick. "
             "To make a cube reach another object (投げて当てて, hit, knock), use op throw with target=<that object>: "
             "throw is the skill that launches the held cube, and target aims it. Never use pour for that. "
-            "Operations: pick (grasp and hold), handover (giver arm + receiver), place (put on table), "
-            "approach, move (direction + distance_cm), open, close, home, throw (upward cube toss + height_cm), "
+            "Operations: pick (grasp and hold), handover (giver arm + receiver), place (put any graspable object on table, "
+            "in a zone, or relative to another object), approach, move (direction + distance_cm 1-45), open, close, home, "
+            "throw (upward cube toss + height_cm). "
+            "Any operation may set optional Body modifiers without computing physics: speed (slow|normal|fast), "
+            "careful (true ONLY when the user explicitly asks to be careful/gentle/avoid hitting things), and "
+            "keep_holding (true to keep holding after place/pour/move). "
             "A throw that must HIT an object (投げて当てて, ぶつけて) is op throw with target=<that object id>: "
             "the cube is aimed so that it reaches it, and the engine verifies the closest approach. Never "
             "replace an aimed throw by a placement or a drop onto the object - that is a different task and "
@@ -162,7 +230,8 @@ class AgentPlanner:
             "release) and release_speed_m_s (0.2-3.0). A free rise of h metres needs about sqrt(2*9.81*h) m/s "
             "at release; short ramp with a long stroke is how to reach it. The skill returns the design and the "
             "measured release speed, so if a throw falls short, raise release_speed_m_s (or stroke_cm) and retry. "
-            "pour (wine_bottle into wine_glass, volume_ml 5 to 35, default 20). "
+            "pour (wine_bottle into wine_glass, optional volume_ml 2 to 130 or null so Body computes the safe volume from "
+            "live fluid state, optional pour_all true when asked to pour everything; use speed/careful/keep_holding as needed). "
             "navigate (drive the mobile base to a known object, stopping at arm's reach from it; only when "
             "capabilities.navigation is true). "
             "For imported robots, read capabilities.skills and detected grippers; never invent an unavailable skill or gripper. "
@@ -170,19 +239,25 @@ class AgentPlanner:
             "Operation joint uses joint=<exact URDF joint name>,position_deg=<requested rotary angle>. "
             "Honor negations and preservation: 'do not pass' forbids a handover; 'leave red where it is' is not a placement. "
             "A request to move a cube INTO a zone means place. A request just to pick means hold. "
-            "Use only objects in world_state: red_cube, blue_cube, and when present wine_bottle, wine_glass. "
-            "Destinations blue_zone, green_zone, left_side, right_side, center, wine_glass for pour. "
-            "For a placement relative to a cube, target is that cube's ID and relation is one of "
-            "on, left_of, right_of, front_of, behind, near. 'On', 'on top', 'stack', '上に乗せる', "
-            "'重ねる' mean place with relation=on. A support/reference noun is NEVER another pick command. "
+            f"Use only objects in world_state: {objects}. "
+            f"Destinations {zones}, left_side, right_side, center, wine_glass for pour. "
+            "For a placement relative to another object, target is that object's ID and relation is one of "
+            "on, in, left_of, right_of, front_of, behind, near (works with any observed object including cubes, "
+            "wine_glass, or wine_bottle; use relation=in to put an object inside a container/vessel if it physically fits, "
+            "and check size_mm vs opening_mm). 'On', 'on top', 'stack', '上に乗せる', "
+            "'重ねる' mean place with relation=on. 'In', 'into', 'inside', '中に入れる', '入れて' for a solid object into "
+            "a container mean place with relation=in. A support/reference noun is NEVER another pick command. "
             "For 'blue on red', object=blue_cube,target=red_cube,relation=on. "
             "In '左側の赤いキューブの上', left describes red's location; the destination is ON red, not left_side. "
             "World +Y is left, -Y is right, +X is forward. Spatial relations use observed object positions. "
             "The glass is a fixed receiving vessel, not graspable. Throw only cubes, upward; default free-flight rise 3 cm. "
-            "Putting wine into a glass means pour liquid, never place the bottle in the glass. Unspecified small pour means 20 mL. "
+            "Putting wine into a glass means pour liquid, never place the bottle in the glass. When the user omits mL, "
+            "choose a clean spill-free volume up to world_state.fluid.glass_remaining_comfortable_ml capped by "
+            "bottle_pourable_ml (or a smaller amount if 'little'/'少し' is asked), and explain the choice in assumptions. "
             "Pour automatically returns the bottle upright to its starting table position and releases it; no extra place action is needed for that. "
             "Object 'it' means the last mentioned object; held:left/held:right mean what that hand actually holds. "
             "Optional arm null means current holder or nearer arm. A hand can hold one cube. "
+            f"{templates_line}"
             "For handover, arm is the GIVER and receiver is the destination hand. Read hand_occupancy. "
             "If right holds blue and user says give it to left, arm MUST be right, receiver left. Never use the same arm twice. "
             "If another hand takes a held cube, use handover, never a second independent table pick. "
@@ -226,7 +301,9 @@ class AgentPlanner:
                 'Return interpretation final_state if the user describes how objects should end up, '
                 'an arrangement, ownership, or asks to exchange what the hands contain without prescribing steps. '
                 'For final_state, express only desired predicates: holding(object,arm), placement(object,target), '
-                'relative_placement(object,target,relation,distance_cm optional). Relations on,left_of,right_of,front_of,behind,near. '
+                'relative_placement(object,target,relation,distance_cm optional). Relations on,in,left_of,right_of,front_of,behind,near. '
+                'Any graspable object may be placed on, in, or beside any other observed object. '
+                'When the user refers to a generic category (e.g. キューブ / a cube) without specifying color, pick one matching observed object and record your choice in assumptions. '
                 'On another cube ALWAYS means type relative_placement, target that cube ID and relation on, never placement in a coloured zone. '
                 'required_relative_conditions gives literal object/reference bindings: preserve them; a support is not another goal subject. '
                 'A request to exchange held cubes means each ends in the opposite hand. Read actual hand_occupancy. '
@@ -298,6 +375,21 @@ class AgentPlanner:
         messages = [{"role": "system", "content": system}, {"role": "user", "content": json.dumps(user, ensure_ascii=False)}]
         content = self._complete(messages, schema)
         payload = self._extract_json(content)
+        # A composite procedure may be requested by name. It is expanded here and then goes through the same
+        # grounding, compiler and contract as any other plan: a template cannot widen what the body can do.
+        if payload.get('template'):
+            from backend.app.planning import task_templates
+            templates = task_templates.load()
+            chosen = templates.get(payload['template'])
+            if chosen is None:
+                raise PlannerProviderError('PROVIDER_INVALID_PROGRAM',
+                                           f'Unknown template {payload["template"]!r}; known: {sorted(templates)}')
+            try:
+                expansion = task_templates.expand(chosen, payload.get('slots') or {}, state,
+                                                  (state or {}).get('capabilities') or {})
+            except task_templates.TemplateError as error:
+                raise PlannerProviderError('PROVIDER_INVALID_PROGRAM', str(error)) from None
+            payload = expansion['envelope']
         if self._interpret_meaning:
             for goal in payload.get('goals',[]):
                 # "on" is a support/contact predicate, not a configurable gap.
@@ -323,7 +415,7 @@ class AgentPlanner:
             # Ollama's native schema decoder constrains the entire program, rather than just
             # asking a small local model to produce something JSON-shaped.
             import httpx
-            if self._ollama_raw_chatml is None:
+            if self._ollama_raw_chatml is None or self._ollama_supports_thinking is None:
                 info = httpx.post("http://127.0.0.1:11434/api/show", json={"model": self.local_model}, timeout=5).json()
                 # Imported Qwen GGUFs can have '{{ .Prompt }}' as their Ollama template.
                 # /api/chat then omits the role delimiters and ignores think=false;
@@ -331,6 +423,14 @@ class AgentPlanner:
                 # Qwen's role format only for this positively identified template defect.
                 self._ollama_raw_chatml = (info.get("model_info", {}).get("general.architecture") == "qwen3vl"
                                            and info.get("template", "").strip() == "{{ .Prompt }}")
+                capabilities = info.get("capabilities")
+                if isinstance(capabilities, list):
+                    self._ollama_supports_thinking = "thinking" in capabilities
+                else:
+                    lowered = self.local_model.lower()
+                    self._ollama_supports_thinking = any(
+                        token in lowered for token in ("qwen3", "deepseek-r1", "gemma4", "lfm3")
+                    )
             request = {"model": self.local_model, "stream": False,
                        "format": schema,
                        "options": {"temperature": 0, "num_predict": max_tokens, "num_ctx": 8192,
@@ -341,9 +441,15 @@ class AgentPlanner:
                 ) + "<|im_start|>assistant\n<think>\n\n</think>\n")
                 endpoint = "generate"
             else:
-                request.update(messages=messages, think=False)
+                request["messages"] = messages
+                if self._ollama_supports_thinking:
+                    request["think"] = False
                 endpoint = "chat"
             response = httpx.post(f"http://127.0.0.1:11434/api/{endpoint}", timeout=timeout, json=request)
+            if response.status_code == 400 and "think" in request and "thinking" in response.text.lower():
+                self._ollama_supports_thinking = False
+                request.pop("think", None)
+                response = httpx.post(f"http://127.0.0.1:11434/api/{endpoint}", timeout=timeout, json=request)
             response.raise_for_status()
             content = response.json()["response"] if self._ollama_raw_chatml else response.json()["message"]["content"]
         else:
@@ -438,9 +544,11 @@ class AgentPlanner:
             assessment = self._extract_json(self._complete(messages,schema,timeout=12.,max_tokens=450))
             if assessment.get('decision') not in legal_actions or not isinstance(assessment.get('reason'),str):
                 raise ValueError('Invalid recovery choice')
-            return {**assessment,'provider':self.configured_provider,'monitor':verdict}
+            reason = grounded_recovery_reason(assessment['decision'], failure, assessment.get('reason'))
+            return {**assessment, 'reason': reason, 'provider': self.configured_provider, 'monitor': verdict}
         except Exception:
-            return {'decision':legal_actions[0],'reason':'モデルによる復旧案を検証できないため、観測状態と実行条件から復旧します。',
+            reason = grounded_recovery_reason(legal_actions[0], failure, None)
+            return {'decision':legal_actions[0],'reason':reason,
                     'provider':'deterministic_fallback','provider_error':'RECOVERY_REASONING_UNAVAILABLE',
                     'monitor':verdict}
 
@@ -475,6 +583,55 @@ class AgentPlanner:
             raise GroundingError('INCOMPLETE_SEMANTIC_COVERAGE: '+str(output.get('reason','uncovered requested work')))
         return output
 
+    def answer_observation(self, instruction: str, state: dict) -> dict | None:
+        """Let the configured AI model answer a pure scene-observation question strictly from live state.
+
+        Scene- and language-agnostic: uses no hardcoded phrase regexes or object tables.
+        Returns None when no AI model is enabled or when the request is not an observation question.
+        """
+        if not self.enabled or not (instruction or "").strip():
+            return None
+        schema = {
+            "type": "object",
+            "properties": {
+                "is_query": {"type": "boolean"},
+                "answer": {"type": ["string", "null"]},
+            },
+            "required": ["is_query", "answer"],
+            "additionalProperties": False,
+        }
+        system = (
+            "Decide whether the user's message is a pure question asking about the current observed scene "
+            "(positions, held objects, support relations, fluid volumes, available capabilities) rather than a "
+            "robot motion request, an unsupported physical task, or a plain greeting. "
+            "If and only if it is a pure scene-observation question, set is_query=true and answer concisely "
+            "in the user's language using ONLY values present in the provided observed scene JSON. Never invent "
+            "unobserved facts or claim an action occurred. Otherwise set is_query=false and answer=null. "
+            "Return JSON only."
+        )
+        scene_view = compact_scene(state)
+        try:
+            raw = self._complete(
+                [
+                    {"role": "system", "content": system},
+                    {
+                        "role": "user",
+                        "content": json.dumps(
+                            {"instruction": instruction, "observed_scene": scene_view, "output_schema": schema},
+                            ensure_ascii=False,
+                        ),
+                    },
+                ],
+                timeout=12.0,
+                max_tokens=300,
+            )
+            output = self._extract_json(raw)
+        except Exception:
+            return None
+        if output.get("is_query") is True and isinstance(output.get("answer"), str) and output["answer"].strip():
+            return {"answer": output["answer"].strip(), "observed": scene_view}
+        return None
+
     def _shadow_plan(self, instruction, state, memory, fallback):
         """Ask the model what it would have said, on a request the rules already answered. Record only.
 
@@ -502,13 +659,25 @@ class AgentPlanner:
 
     def plan(self, instruction: str, state: dict, memory: list[dict] | None = None) -> AgentPlan:
         started = time.perf_counter()
+        # Keep the caller's original wording available to the compiler: grounding rewrites the
+        # sentence, and phrases like 掴んでいる状態の disappear from the resolved text, so a maintain-hold
+        # request would stop being recognised if this were overwritten with the resolved form.
+        state = {**state, 'instruction': state.get('instruction') or instruction}
         try:
-            observed_binding = bind_scene_references(instruction,state)
-            instruction = observed_binding.instruction
+            observed_binding = ground(instruction, state)
+            instruction = observed_binding['instruction']
         except SceneReferenceError as error:
             raise PlannerProviderError('REFERENCE_NOT_PRESENT',str(error)) from None
+        except GroundingError as error:
+            # An unrecorded or contradictory rewrite is a planning refusal, not a parse quirk.
+            raise PlannerProviderError('INSTRUCTION_GROUNDING_INCONSISTENT', str(error)) from None
         if unsupported_group_request(instruction):
             raise PlannerProviderError('UNSUPPORTED_TASK', 'GROUP_GRASP_UNSUPPORTED: one-hand grouped or simultaneous multi-cube acquisition has no executable contact contract')
+        # An unnamed robot hand may be selected; an explicitly human recipient cannot
+        # be reinterpreted as the other gripper when no human-transfer skill exists.
+        if re.search(r'(?:人|私|あなた|ユーザー)(?:の)?手?(?:に|へ)[^。、,]*?(?:渡|手渡)|'
+                     r'\b(?:hand|pass|give)\b[^.!]*?\b(?:person|human|me|user)\b',instruction,re.I):
+            raise PlannerProviderError('ROBOT_CAPABILITY','Human handover is not a supported physical action')
         literal_holders = holding_conditions(instruction, state)
         for name in {c['object'] for c in literal_holders}:
             if len({c['arm'] for c in literal_holders if c['object']==name}) > 1:
@@ -517,14 +686,69 @@ class AgentPlanner:
         fallback = None
         fallback_source = None
         fallback_error = None
+        required_holders = []
         try:
             fallback_source = parse_fallback(instruction, state)
-            fallback = compile_prepared_program(fallback_source, state)
-            validate_instruction_relations(fallback, instruction, state)
+            # Retain independently explicit holders even when another source action is infeasible.
+            # A later source placement supersedes acquisition; do not promote an intermediate pick.
+            last_source = {a.object: (i, a) for i, a in enumerate(fallback_source.actions) if a.object}
+            inst = state.get('instruction', '')
+            maintains_hold = bool(re.search(
+                r'持ったまま|維持したまま|持っている状態|掴んだまま|つかんだまま|握ったまま|保持したまま|'
+                r'掴んでいる状態|つかんでいる状態|握っている状態|保持している状態|while\s+holding|keep\s+holding',
+                inst))
+            # A preceding acquisition is preparation when that object later becomes a
+            # placement support, UNLESS the user explicitly requested maintaining the held state!
+            final_holders = {(a.object, a.arm) for i, a in last_source.values()
+                             if a.op in {'pick', 'lift'} and (
+                                 maintains_hold or not any(
+                                     later.op == 'place' and later.relation and later.target == a.object
+                                     for later in fallback_source.actions[i + 1:]))}
+            required_holders = [c for c in literal_holders if (c['object'], c['arm']) in final_holders]
+            candidate_fallback = compile_prepared_program(fallback_source, state)
+            validate_instruction_relations(candidate_fallback, instruction, state, required_holders=required_holders)
+            fallback = candidate_fallback
         except (ValueError, KeyError) as exc:
             fallback_error = str(exc)
             if fallback_error.startswith("This scene has only"):
                 raise PlannerProviderError("UNKNOWN_OBJECT", fallback_error) from None
+        # A configured learned backend proposes, and only as a proposal. It is compared against the same
+        # grounded interpretation the grammar produced and then goes through the relation, obligation and
+        # plan checks - it has no path that skips them, and Genesis still measures success.
+        policy_attempt = None
+        try:
+            backend = policy_backend_from_env()
+        except Exception as error:
+            backend, policy_attempt = None, {'ok': False, 'error': f'{type(error).__name__}: {error}'}
+        if backend is not None:
+            try:
+                proposed = compile_prepared_program(backend.propose(instruction, state), state)
+                validate_instruction_relations(proposed, instruction, state, required_holders=required_holders)
+                missing = missing_obligations(instruction, proposed)
+                if missing:
+                    raise GroundingError('policy proposal omits ' + ', '.join(missing))
+                if fallback is not None:
+                    requested_objects = {a.get('object') for a in fallback.program['actions'] if a.get('object')}
+                    proposed_objects = {a.get('object') for a in proposed.program['actions'] if a.get('object')}
+                    if requested_objects != proposed_objects:
+                        raise GroundingError(f'policy proposal changed the requested objects: '
+                                             f'{sorted(proposed_objects)} vs {sorted(requested_objects)}')
+                    if program_signature(proposed) != program_signature(fallback):
+                        raise GroundingError('policy proposal changes the grounded actions/hands; '
+                                             'refusing it rather than executing a different task')
+                valid, errors = validate_plan(proposed, state)
+                if not valid:
+                    raise GroundingError('; '.join(errors))
+                proposed.provider = f'policy:{backend.name}'
+                proposed.model_called = False
+                proposed.planning_evidence = {**(proposed.planning_evidence or {}),
+                                              'policy_backend': {'ok': True, 'backend': backend.name},
+                                              'grounding': {k: observed_binding[k] for k in
+                                                            ('original', 'instruction', 'steps', 'observed')}}
+                return proposed
+            except Exception as error:
+                policy_attempt = {'ok': False, 'backend': getattr(backend, 'name', 'unknown'),
+                                  'error': f'{type(error).__name__}: {str(error)[:300]}'}
         plan = None
         model_plan = None
         provider_error = None
@@ -589,8 +813,9 @@ class AgentPlanner:
                         represented = {g.object for g in program.goals} | {g.target for g in program.goals}
                         if mentioned - represented - set(program.keep_in_place):
                             raise GroundingError('Final goals omit explicitly mentioned objects: ' + str(sorted(mentioned-represented-set(program.keep_in_place))))
-                        if mentioned:
-                            extras = {g.object for g in program.goals} - mentioned
+                        allowed_for_goals = mentioned | allowed_category_objects(instruction, state)
+                        if allowed_for_goals:
+                            extras = {g.object for g in program.goals} - allowed_for_goals
                             if extras:
                                 raise GroundingError('Do not invent tasks for unrequested objects: '+str(sorted(extras)))
                         conditions = holding_conditions(instruction, state)
@@ -661,7 +886,7 @@ class AgentPlanner:
                         candidate.planning_evidence = {**(candidate.planning_evidence or {}),
                             'semantic_binding_repairs': binding_repairs}
                         candidate.assumptions.append('文章で指定された物体・保持者・支持物の対応を優先しました。補正内容は実行ログに記録します。')
-                    validate_instruction_relations(candidate, instruction, state)
+                    validate_instruction_relations(candidate, instruction, state, required_holders=required_holders)
                     missing = missing_obligations(instruction, candidate)
                     if missing:
                         raise GroundingError("The program omits an operation the instruction asks for: "
@@ -672,15 +897,25 @@ class AgentPlanner:
                         if audit:
                             candidate.planning_evidence = {**(candidate.planning_evidence or {}),'semantic_coverage_audit':audit}
                     if fallback:
-                        # When the explicit grammar understood the ENTIRE request, the model
-                        # may not drop a handover, swap a colour, or change an explicit arm.
-                        def signature(p):
-                            # Compare physical intentions after compilation. 'Pick then
-                            # hand over' and an auto-acquiring handover are equivalent;
-                            # an already-held pick may also be an explicit no-op.
-                            return program_signature(p)
-                        if signature(candidate) != signature(fallback):
-                            raise GroundingError("Program changes explicit actions/hands in instruction. Expected: " + json.dumps(fallback.program, ensure_ascii=False))
+                        fallback_objs = {a.get('object') for a in fallback.program['actions'] if a.get('object')}
+                        candidate_objs = {a.get('object') for a in candidate.program['actions'] if a.get('object')}
+                        if fallback_objs != candidate_objs:
+                            raise GroundingError(f"Model changed requested objects: {candidate_objs} != {fallback_objs}")
+                        fallback_preps = (fallback.planning_evidence or {}).get('preparations', [])
+                        candidate_preps = (candidate.planning_evidence or {}).get('preparations', [])
+                        if fallback_preps and not candidate_preps and len(program.actions) > len(fallback_source.actions):
+                            raise GroundingError("Model invented explicit setdown actions bypassing canonical preparation")
+                        if not self.capability_mode:
+                            def signature(p):
+                                sig = program_signature(p)
+                                if not amounts:
+                                    sig = [
+                                        (row[:8] + (None,) + row[9:]) if row[0] == "pour_liquid" else row
+                                        for row in sig
+                                    ]
+                                return sig
+                            if signature(candidate) != signature(fallback):
+                                raise GroundingError("Program changes explicit actions/hands in instruction. Expected: " + json.dumps(fallback.program, ensure_ascii=False))
                     valid, errors = validate_plan(candidate, state)
                     if not valid:
                         raise GroundingError("; ".join(errors))
@@ -691,7 +926,11 @@ class AgentPlanner:
                     raw = response["raw"]
                     break
                 except (ValueError, KeyError) as exc:
-                    self._repair_feedback = str(exc)[:3000]
+                    msg = str(exc)
+                    if "PHYSICAL_FIT_ERROR:" in msg:
+                        clean_msg = msg.split("PHYSICAL_FIT_ERROR:", 1)[1].strip()
+                        raise PlannerProviderError("UNSUPPORTED_TASK", clean_msg) from exc
+                    self._repair_feedback = msg[:3000]
                     if fallback:
                         self._repair_feedback += "\nThe complete explicit instruction grounds to: " + json.dumps(fallback.program, ensure_ascii=False)
                     provider_error = "PROVIDER_INVALID_PROGRAM"
@@ -721,7 +960,14 @@ class AgentPlanner:
             # fallback_verdict. Without this a scene the solver could not satisfy was reported as
             # "instruction not understood", which points a reader at the wrong component.
             model_detail = self._repair_feedback if use_ai else None
-            detail = str(model_detail or fallback_error or provider_error)
+            if model_detail and model_detail.startswith("model provider"):
+                detail = model_detail
+            elif fallback_error and model_detail:
+                detail = f"{fallback_error}; model repair rejected: {model_detail}"
+            elif model_detail:
+                detail = str(model_detail)
+            else:
+                detail = str(fallback_error or provider_error)
             if "ROBOT_CAPABILITY:" in detail:
                 category = "ROBOT_CAPABILITY"
             elif detail.startswith("GOAL_UNREACHABLE"):
@@ -731,9 +977,13 @@ class AgentPlanner:
             via = "after the model was asked" if use_ai else "without asking the model"
             raise PlannerProviderError(category, f"Cannot ground the full instruction ({via}): {detail[:600]}")
         plan.provider_error = provider_error
-        if observed_binding.decisions:
-            plan.planning_evidence = {**(plan.planning_evidence or {}),'scene_bindings':observed_binding.decisions}
-            plan.assumptions += [d['explanation'] for d in observed_binding.decisions]
+        if policy_attempt is not None:
+            plan.planning_evidence = {**(plan.planning_evidence or {}), 'policy_backend': policy_attempt}
+        if observed_binding['decisions']:
+            plan.planning_evidence = {**(plan.planning_evidence or {}),
+                                      'scene_bindings':observed_binding['decisions'],
+                                      'grounding':{k:observed_binding[k] for k in ('original','instruction','steps','observed')}}
+            plan.assumptions += [d['explanation'] for d in observed_binding['decisions'] if d['explanation']]
         plan.raw_response = raw
         plan.model_called = bool(use_ai)
         # 'skipped_because' answers one question only: why the model was not called.
@@ -753,11 +1003,17 @@ class AgentPlanner:
         plan.planning_latency = time.perf_counter() - started
         if language_stages:
             plan.planning_evidence = {**(plan.planning_evidence or {}), 'language_stages': language_stages}
-        # Keep the established idempotent place behaviour, but verify it physically at execution.
+        # An idempotent place: the requested condition already holds, so there is nothing to move, but the
+        # request itself is unchanged. Measured 2026-11-09: rewriting the goal to `already_at_target` and
+        # planning only a return_home froze a contract whose allowed motion was empty, so the next attempt
+        # ("place blue into the green zone", already inside it) was refused as manipulating an unrequested
+        # object. The goal stays a placement, the steps become empty, and the physical check still runs.
         if plan.goal["type"] == "place_in_zone" and self._already_at_target(state, plan.goal["object"], plan.goal["target"]):
-            from backend.app.models.schemas import PlanStep
-            plan.goal["type"] = "already_at_target"
-            plan.steps = [PlanStep(skill="return_home", arm=plan.arm)]
+            plan.goal["already_satisfied"] = True
+            plan.goal["already_satisfied_basis"] = self._already_at_target_basis(state, plan.goal["object"], plan.goal["target"])
+            # Nothing to move, so nothing is planned. Homing is not part of this request: measured
+            # 2026-11-09, a homing step made an already-satisfied placement fail when the arm could not home.
+            plan.steps = []
         return plan
 
     @staticmethod
@@ -770,11 +1026,33 @@ class AgentPlanner:
 
     @staticmethod
     def _already_at_target(state: dict, obj: str, target: str) -> bool:
-        a = next((x.get("position") for x in state["objects"] if x["id"] == obj), None)
+        return AgentPlanner._already_at_target_basis(state, obj, target).get('satisfied') is True
+
+    @staticmethod
+    def _already_at_target_basis(state: dict, obj: str, target: str) -> dict:
+        """Whether the placement already holds, and the numbers that decided it."""
+        item = next((x for x in state["objects"] if x["id"] == obj), {})
+        a = item.get('position')
         b = next((x.get("position") for x in state["targets"] if x["id"] == target), None)
         if a is None or b is None:
-            return False
-        return sum((a[i] - b[i]) ** 2 for i in (0, 1)) ** .5 <= .04 and abs(a[2] - b[2]) <= .05 and not any(state.get("robot", {}).get(f"{s}_arm", {}).get("held_object") == obj for s in ("left", "right"))
+            return {'satisfied': False, 'reason': 'NOT_OBSERVED'}
+        held = next((s for s in ("left", "right")
+                     if state.get("robot", {}).get(f"{s}_arm", {}).get("held_object") == obj), None)
+        planar = sum((a[i] - b[i]) ** 2 for i in (0, 1)) ** .5
+        from backend.app.skills.placement_geometry import measure_snapshot
+        geometry = measure_snapshot(state, obj, target)
+        speed = float(item.get('linear_speed_m_s', 0.))
+        basis = {'satisfied': bool(geometry['contained'] is True and abs(a[2] - b[2]) <= .05
+                                   and held is None and speed < .02),
+                 'linear_speed_m_s': speed,
+                 'placement_geometry': geometry,
+                 'distance_m': float(planar), 'height_offset_m': float(abs(a[2] - b[2])),
+                 'tolerance_m': .04 if geometry.get('region', {}).get('kind') == 'point' else None,
+                 'height_tolerance_m': .05, 'object_position': list(a),
+                 'target_position': list(b), 'held_by': held}
+        if held is not None:
+            basis['reason'] = 'HELD_BY_ARM'
+        return basis
 
 
 def validate_plan(plan: AgentPlan, state: dict) -> tuple[bool, list[str]]:
@@ -785,7 +1063,8 @@ def validate_plan(plan: AgentPlan, state: dict) -> tuple[bool, list[str]]:
     object_skills = {"approach_object", "grasp_object", "lift_object", "release_object", "handover_object", "throw_object", "pour_liquid", "move_to_object"}
     held = observed_holds(state)
     approached = {}
-    if not plan.steps or len(plan.steps) > 144:
+    satisfied_without_motion = plan.goal.get('already_satisfied') is True and plan.goal.get('type') == 'place_in_zone'
+    if (not plan.steps and not satisfied_without_motion) or len(plan.steps) > 144:
         errors.append("Plan must contain 1–144 compiled skills")
     for i, step in enumerate(plan.steps):
         allowed = state.get("capabilities", {}).get("skills")

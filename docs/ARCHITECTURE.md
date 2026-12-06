@@ -407,10 +407,18 @@ successful execution steps and is cleared with a scene reset. It is a reference 
 of ownership; hand occupancy is always observed from Genesis contacts.
 
 `verification/goal_verification.py` checks every final object predicate, including objects placed
-earlier in the task. Holding requires both fingers and an elevated object. Placement requires
-horizontal error <=40mm, vertical error <=50mm, no finger contact, linear speed <20mm/s, and
-less than 2mm displacement over 100 physics steps (100ms in the official cube scene, longer
-with a larger physics timestep). Unmentioned objects must stay within
+earlier in the task. Holding requires both fingers and an elevated object. A circular zone contains
+all projected collision vertices, not merely the object centre. The backend exposes the zone's model
+radius and the object's current world-space collision footprint; `skills/placement_geometry.py` owns
+containment for live verification, snapshot planning and candidate-local slack. Missing geometry is
+unknown, never containment. Unbounded table point goals retain a centre tolerance of 40mm. Placement
+also requires vertical error <=50mm, no finger contact, linear speed <20mm/s and less than 2mm
+displacement over 100 physics steps (100ms in the official cube scene, longer with a larger physics
+timestep). Snapshot goal checks are planning observations, not this final settling test. Candidate IK
+and typical carry-error estimates do not certify transport; only a position-only controller refusal
+may be relaxed within the candidate's slack, followed by a live footprint recheck. Safety refusals and
+unknown errors are retained. Implicit-current-seed IK results are not cached across arm movement.
+Unmentioned objects must stay within
 6mm of their initial positions. The displayed result includes measured errors and tolerances.
 A truncated plan or an unfinished skill cannot become a success just because some final position
 happens to match.

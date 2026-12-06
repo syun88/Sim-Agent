@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import type { Execution, Frame, Plan } from './types'
+import { placementMeasurement } from './verification'
 
 const examples = [
   'Move the red cube into the blue zone.',
@@ -70,6 +71,8 @@ export default function App() {
     if (verificationEvent) setVerification(verificationEvent.verification)
   }, [events])
 
+  const placementMeasure = placementMeasurement(verification)
+
   return (
     <div className="min-h-screen bg-[#050910] text-slate-100 font-sans">
       <header className="flex items-center justify-between px-6 py-4 border-b border-white/10">
@@ -137,7 +140,7 @@ export default function App() {
               <div className="space-y-2 text-xs">
                 <div className={verification.success ? 'text-emerald-400' : 'text-rose-400'}>{verification.success ? 'SUCCESS' : 'FAILED'}</div>
                 <Line label="Horizontal error" value={`${(verification.horizontal_position_error * 1000).toFixed(1)} mm`} />
-                <Line label="Tolerance" value={`${(verification.tolerance * 1000).toFixed(1)} mm`} />
+                <Line label={placementMeasure.label} value={placementMeasure.value} />
                 <Line label="Released" value={String(verification.released)} />
                 <Line label="Stable" value={String(verification.stable)} />
               </div>

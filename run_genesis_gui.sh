@@ -8,25 +8,45 @@ if [[ ! -f .env ]]; then
   echo "Note: .env not found; using the installed local planner or the labelled deterministic fallback." >&2
 fi
 
-# Prefer the locally installed vision/tool model when the caller has not chosen a planner.
-if [[ -z "${OPENARM_LOCAL_PLANNER:-}" ]]; then
-  if command -v ollama >/dev/null 2>&1 && ollama list 2>/dev/null | awk '{print $1}' | grep -qx 'qwen3-vl:4b'; then
-    export OPENARM_LOCAL_PLANNER=1
+# Detect installed Ollama models and enable the local planner automatically when available.
+# Previously this checked only for 'qwen3-vl:4b', which left OPENARM_LOCAL_PLANNER unset for
+# any other installed model (causing free-form Japanese instructions to fail without asking the model).
+OLLAMA_INSTALLED=""
+if command -v ollama >/dev/null 2>&1; then
+  OLLAMA_INSTALLED="$(ollama list 2>/dev/null | awk 'NR > 1 && $1 != "" {print $1}' || true)"
+fi
+
+if [[ -z "${OPENARM_OLLAMA_MODEL:-}" ]]; then
+  for candidate in qwen3.5:4b qwen3.5:9b qwen3:4b qwen3:8b qwen2.5:7b qwen2.5:3b lfm3 lfm3:latest gemma4:e4b qwen3-vl:4b; do
+    if printf '%s\n' "$OLLAMA_INSTALLED" | grep -qx "$candidate"; then
+      export OPENARM_OLLAMA_MODEL="$candidate"
+      break
+    fi
+  done
+  if [[ -z "${OPENARM_OLLAMA_MODEL:-}" && -n "$OLLAMA_INSTALLED" ]]; then
+    export OPENARM_OLLAMA_MODEL="$(printf '%s\n' "$OLLAMA_INSTALLED" | head -n 1)"
   fi
 fi
-# The planning model must produce CONTENT, and the thinking models here do not: measured 2026-10-26 on
-# this host, qwen3-vl:4b spent every output token in the thinking channel (content=0 even at
-# num_predict=2000, 7726 characters of thinking) and qwen3:1.7b returned nothing at all, while qwen2.5:3b
-# answered a planning request in 0.4-1.5 s with a usable action list. Vision remains available - set
-# OPENARM_OLLAMA_MODEL to a vision model when images are part of the state.
-export OPENARM_OLLAMA_MODEL="${OPENARM_OLLAMA_MODEL:-qwen2.5:3b}"
+export OPENARM_OLLAMA_MODEL="${OPENARM_OLLAMA_MODEL:-qwen3.5:4b}"
 
-# Every task goes through the model when one is installed: the deterministic grammar stays as the
-# labelled fallback for the cases the model's program is refused, not as the default answer. Set
-# OPENARM_CAPABILITY_MODE=0 to run the rules-first behaviour again.
-if [[ -z "${OPENARM_CAPABILITY_MODE:-}" ]] && command -v ollama >/dev/null 2>&1 \
-   && ollama list 2>/dev/null | awk '{print $1}' | grep -qx "${OPENARM_OLLAMA_MODEL}"; then
-  export OPENARM_CAPABILITY_MODE=1
+if printf '%s\n' "$OLLAMA_INSTALLED" | grep -qx "${OPENARM_OLLAMA_MODEL}"; then
+  if [[ -z "${OPENARM_LOCAL_PLANNER:-}" ]]; then
+    export OPENARM_LOCAL_PLANNER=1
+  fi
+  # Every task goes through the model when one is installed: the deterministic grammar stays as the
+  # labelled fallback for the cases the model's program is refused, not as the default answer. Set
+  # OPENARM_CAPABILITY_MODE=0 to run the rules-first behaviour again.
+  if [[ -z "${OPENARM_CAPABILITY_MODE:-}" ]]; then
+    export OPENARM_CAPABILITY_MODE=1
+  fi
+  echo "Local planner: Ollama (${OPENARM_OLLAMA_MODEL})"
+elif [[ ! -f .env ]]; then
+  if [[ -z "$OLLAMA_INSTALLED" ]]; then
+    echo "Note: Ollama is not running or has no models pulled; using the labelled deterministic fallback only." >&2
+    echo "      Start Ollama and pull a model (e.g. 'ollama pull qwen3.5:4b') for free-form language instructions." >&2
+  else
+    echo "Note: Requested Ollama model '${OPENARM_OLLAMA_MODEL}' is not installed; using deterministic fallback." >&2
+  fi
 fi
 
 uv sync

@@ -51,3 +51,43 @@ def resolved_scene_xml(path: Path | str = DEMO_SCENE_PATH) -> str:
     return text.replace(CELL_XML_TOKEN, official_cell_xml()).replace(
         ASSETS_DIR_TOKEN, official_assets_dir()
     )
+
+
+def zone_site_spec(name: str) -> dict | None:
+    """Return the model-authored position, cylinder dimensions, and RGBA of a zone site.
+
+    Single source of truth shared by containment checks and visual-only zone discs in Genesis.
+    """
+    import xml.etree.ElementTree as ET
+
+    try:
+        root = ET.fromstring(resolved_scene_xml())
+    except Exception:
+        return None
+    site_name = f"{name}_site"
+    for body in root.iter("body"):
+        for site in body.findall("site"):
+            if site.attrib.get("name") != site_name:
+                continue
+            size_vals = [float(v) for v in (site.attrib.get("size") or "").split()]
+            if not size_vals:
+                return None
+            body_pos = [float(v) for v in (body.attrib.get("pos") or "0 0 0").split()]
+            site_pos = [float(v) for v in (site.attrib.get("pos") or "0 0 0").split()]
+            pos = tuple(body_pos[i] + site_pos[i] for i in range(3))
+            radius = size_vals[0]
+            half_height = size_vals[1] if len(size_vals) > 1 else 0.001
+            rgba_vals = [float(v) for v in (site.attrib.get("rgba") or "0.2 0.6 1.0 0.45").split()]
+            rgba = tuple(rgba_vals[:4]) if len(rgba_vals) >= 4 else (0.2, 0.6, 1.0, 0.45)
+            return {"pos": pos, "radius": radius, "height": max(0.001, 2.0 * half_height), "rgba": rgba}
+    return None
+
+
+def zone_site_radius(name: str) -> float | None:
+    """The radius the model file gives this zone's site, so a zone's extent can be measured.
+
+    Zones are MJCF sites, not links, so they have no axis-aligned box to read back. The radius is in the
+    model (`<site name="blue_zone_site" size="0.055 0.001">`), which is where the extent actually comes from.
+    """
+    spec = zone_site_spec(name)
+    return float(spec["radius"]) if spec is not None else None

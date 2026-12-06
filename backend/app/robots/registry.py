@@ -41,7 +41,10 @@ def available_robots():
     for path in sorted(GENERATED_ROOT.glob("*/profile.json")):
         if json.loads(path.read_text()).get('redirect_to'):
             continue
-        profile = get_profile(path.parent.name)
+        try:
+            profile = get_profile(path.parent.name)
+        except ValueError:
+            continue
         robots[profile['id']] = profile
     return list(robots.values())
 

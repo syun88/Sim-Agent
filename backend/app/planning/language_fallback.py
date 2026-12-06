@@ -16,12 +16,12 @@ VERBS = re.compile(
     r"(?P<throw>投げ(?:て|る|ろ)|放り(?:投げて|投げる)|上[にへ](?:軽く|ぽんと|そっと|少し|ちょっと|\s)*放(?:って|つ)|\bthrow\b|\btoss\b)"
     r"|(?P<pour>注(?:いで|ぐ|げ)|そそ(?:いで|ぐ)|\bpour\b)"
     r"|(?P<handover>受け渡(?:して|す)|渡(?:した|して|す|せ)|手渡(?:して|す)|\bhandover\b|\bhand[ -]over\b|\bpass(?:es)?\b|\bhand(?=\s+(?:it|the|that)))"
-    r"|(?P<place>置(?:いた|いて|く|け)|(?:乗|載)せ(?:て|る)|重ね(?:て|る)|積(?:んで|む)|入(?:れて|れる)|運(?:んで|ぶ)|\bplace\b|\bput(?:s)?\b|\bstack\b|\bset\s+down\b|\bleave\b)"
-    r"|(?P<pick>掴(?:んで|む|め)|つか(?:んで|む)|持ち上げ(?:て|る)|持って(?:いて|て)?|保持(?:して(?:おいて)?|する)?|握(?:って|る)|取(?:って|る)|と(?:って|る)|\bpick(?:s)?(?:\s+up)?\b|\bgrab\b|\bgrasp\b|\btake(?:s)?\b|\blift\b)"
+    r"|(?P<place>置(?:いた|いて|く|け)|(?<![てで])お(?:いた|いて|く|け)|(?:乗|載)せ(?:て|る)|重ね(?:て|る)|積(?:んで|む)|入(?:れて|れる)|運(?:んで|ぶ)|\bplace\b|\bput(?:s)?\b|\bstack\b|\bset\s+down\b|\bleave\b)"
+    r"|(?P<pick>掴(?:んで|む|め)|つか(?:んで|む)|持ち上げ(?:て|る)|持たせ(?:て|る)?|持って(?:いて|て)?|保持(?:して(?:おいて)?|する)?|握(?:って|る)|取(?:って|る)|と(?:って|る)|\bpick(?:s)?(?:\s+up)?\b|\bgrab\b|\bgrasp\b|\btake(?:s)?\b|\blift\b)"
     r"|(?P<approach>近づ(?:いて|けて|く)|アプローチ|\bapproach\b)"
     r"|(?P<open>開(?:いて|けて|く|け)|\bopen\b)"
     r"|(?P<close>閉(?:じて|めて|じる|める)|\bclose\b)"
-    r"|(?P<home>初期姿勢|ホーム|\bhome\b)"
+    r"|(?P<home>(?:(?:初期姿勢|初期位置|ホーム|元の?姿勢)(?:に|へ)?\s*)(?:戻(?:って|して|す|る)|帰(?:って|る))?|(?:(?:両|[左右]の?)(?:手|腕|アーム)|(?:手|腕|アーム))を(?:元の?(?:位置|姿勢)|初期(?:姿勢|位置)|ホーム)?(?:に|へ)?戻(?:って|して|す|る)|\b(?:return|go|move(?:\s+(?:the\s+|both\s+|left\s+|right\s+)?arms?)?)\s+home\b|\bhome\b)"
     r"|(?P<move>動か(?:して|す)|移動(?:して|する)?|\bmove\b)", re.I,
 )
 ARMS = {"left": r"左(?:手|腕|アーム|ハンド)?|\bleft(?:\s+(?:hand|arm))?\b", "right": r"右(?:手|腕|アーム|ハンド)?|\bright(?:\s+(?:hand|arm))?\b"}
@@ -38,12 +38,15 @@ def acting_arm(text: str) -> str | None:
     'on the right ... with the left hand' contains two sides but only one actor.
     Keep the broad mentions helper for receiver/direction references.
     """
+    # Exclude passive holding condition clauses (e.g. "右手で持っている状態を維持したまま")
+    # which specify the held reference, not the acting arm performing the placement.
+    cleaned_text = re.sub(r'[左右](?:手|腕)(?:で[^\s、,]*?)?(?:状態)?(?:を維持したまま|のまま|の状態で|を持ったまま)', ' ', text)
     patterns = [r'([左右])(?:手|腕|アーム|ハンド)(?:で|が|は)',
                 r'\b(?:with|using|by)\s+(?:your\s+|the\s+)?(left|right)\s+(?:hand|arm|gripper)\b',
                 r'\b(?:the\s+)?(left|right)\s+(?:hand|arm|gripper)\s+(?:picks?|grabs?|grasps?|takes?|holds?|lifts?|moves?)\b']
     sides = []
     for pattern in patterns:
-        for match in re.finditer(pattern, text, re.I):
+        for match in re.finditer(pattern, cleaned_text, re.I):
             value = match.group(1).lower()
             sides.append('left' if value in {'left','左'} else 'right')
     if len(set(sides)) > 1:
@@ -52,10 +55,17 @@ def acting_arm(text: str) -> str | None:
 
 
 def target_in(text: str) -> str | None:
+    from backend.app.planning import catalog as scene_catalog
+
     if re.search(r"グラス|\bglass\b", text, re.I):
         return "wine_glass"
     if re.search(r"そこに|同じ場所|\bthere\b|\bsame (?:place|target)\b", text):
         return "there"
+    # Catalog zones first: a zone the scene declares is reachable by any of its names, and the wording
+    # below is the spatial vocabulary that is not a zone in the catalog.
+    for target, pattern in scene_catalog.alias_patterns(scene_catalog.load().zones).items():
+        if re.search(pattern, text, re.I):
+            return target
     for target, pattern in {
         "blue_zone": r"blue[ _]*(?:zone|target)|青(?:い|の)?(?:ゾーン|エリア)",
         "green_zone": r"green[ _]*(?:zone|target)|緑(?:の|色の)?(?:ゾーン|エリア)",
@@ -81,7 +91,7 @@ def direction_in(text: str) -> str | None:
 
 def motion_distance_cm(text: str) -> float | None:
     """Read explicit SI units; a leading m in 'millimeters' is never meters."""
-    match = re.search(r'(\d+(?:\.\d+)?)\s*(mm\b|millimet(?:er|re)s?\b|ミリ(?:メートル)?|cm\b|centimet(?:er|re)s?\b|センチ(?:メートル)?|m\b|met(?:er|re)s?\b|メートル)', text, re.I)
+    match = re.search(r'(\d+(?:\.\d+)?)\s*(mm(?![a-z])|millimet(?:er|re)s?(?![a-z])|ミリ(?:メートル)?|cm(?![a-z])|centimet(?:er|re)s?(?![a-z])|センチ(?:メートル)?|m(?![a-z])|met(?:er|re)s?(?![a-z])|メートル)', text, re.I)
     if not match:
         return None
     value, unit = float(match.group(1)), match.group(2).lower()
@@ -135,9 +145,15 @@ def parse_fallback(instruction: str, state: dict) -> TaskProgram:
         r"(?:(?:元の(?:場所|ところ)|元)[にへ])?戻して(?:おいて|ね)?[。.!！\s]*)?", text)
     if noun_pour:
         amount = noun_pour.group("before") or noun_pour.group("after")
+        if amount:
+            vol, assumptions = float(amount), []
+        else:
+            from backend.app.body.fluid import recommended_pour_volume_ml
+            vol, reason = recommended_pour_volume_ml(state, text)
+            assumptions = [reason]
         return TaskProgram(actions=[TaskAction(op="pour", object="wine_bottle", target="wine_glass",
-                                               volume_ml=float(amount) if amount else 20.)],
-                           assumptions=[] if amount else ["Unspecified small pour means 20 mL"])
+                                               volume_ml=vol)],
+                           assumptions=assumptions)
     # A colour or ID by itself is a useful informal pick request; prose without a verb isn't.
     if re.fullmatch(r"(?:red|blue)(?:[ _-]*cube)?|[赤青](?:い|の)?(?:キューブ|ブロック|箱)?", text):
         return TaskProgram(actions=[TaskAction(op="pick", object=named_objects(text, state)[0])])
@@ -252,7 +268,7 @@ def parse_fallback(instruction: str, state: dict) -> TaskProgram:
             action.object = obj or ("wine_bottle" if "wine_bottle" in {o["id"] for o in state["objects"]} else None)
             action.target = "wine_glass"
             match = re.search(r"(\d+(?:\.\d+)?)\s*(?:ml|ミリリットル)", segment, re.I)
-            action.volume_ml = float(match.group(1)) if match else 20.
+            action.volume_ml = float(match.group(1)) if match else None
         actions.append(action)
         if names:
             last_object = names[0]

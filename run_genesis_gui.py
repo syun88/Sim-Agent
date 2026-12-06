@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
@@ -31,13 +32,29 @@ def make_executor(env):
     return ImportedRobotExecutor(env)
 
 
+def _install_thread_dump() -> bool:
+    """Let SIGUSR1 dump every thread's stack.
+
+    A hung viewer gives no Python-level clue, and attaching a profiler needs elevated ptrace permissions here.
+    Registering faulthandler means `kill -USR1 <pid>` writes all stacks to stderr, which lands in the journal.
+    """
+    if os.environ.get('OPENARM_THREAD_DUMP', '0') == '0':
+        return False
+    import faulthandler
+    import signal
+    faulthandler.register(signal.SIGUSR1, all_threads=True)
+    print('Thread dump enabled: kill -USR1 <pid>', flush=True)
+    return True
+
+
 def main() -> None:
     from backend.app.simulation.runtime_owner import acquire_genesis_owner
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--headless', action='store_true', help='Same real physics/executor without a native window')
     parser.add_argument('--once', action='store_true', help='Exit after executing one command (integration verification)')
     parser.add_argument('--backend-url', default=BACKEND_URL)
-    parser.add_argument('--scene', choices=['cubes', 'wine'], default='cubes', help='Initial Genesis scene')
+    parser.add_argument('--scene', choices=['cubes', 'wine', 'mixed'], default=None,
+                        help='Initial Genesis scene (defaults to OPENARM_SCENE, then cubes)')
     parser.add_argument('--robot', help='Imported robot ID; default is the saved selection or OpenArm')
     args = parser.parse_args()
     acquire_genesis_owner()
@@ -45,6 +62,7 @@ def main() -> None:
     # Fully grounded requests need no model round trip; unfamiliar language still
     # uses the configured model. An explicit shell/.env value takes precedence.
     os.environ.setdefault('OPENARM_FAST_LANGUAGE', '1')
+    os.environ.setdefault('OPENARM_BODY_PROTOTYPE', '1')
     planner = AgentPlanner()
     viewer_id = str(uuid.uuid4())
     client = httpx.Client(base_url=args.backend_url, timeout=2.0)
@@ -60,50 +78,152 @@ def main() -> None:
         os.environ['GENESIS_SHOW_VIEWER'] = '0'
     else:
         os.environ.setdefault('GENESIS_SHOW_VIEWER', '1')
+    if os.environ.get('GENESIS_SHOW_VIEWER', '1') != '0' and os.environ.get('OPENARM_GL_ERROR_CHECKING', '0') == '0':
+        try:
+            # Keep OpenGL.error._ErrorChecker intact so OpenGL.EGL still initializes for
+            # offscreen cameras without AttributeError, while clearing GL's checker before
+            # OpenGL.GL imports so GL calls attach no glGetError errcheck wrapper.
+            import OpenGL
+            import OpenGL.error  # noqa: F401
+            from OpenGL.raw.GL import _errors as gl_errors
+            gl_errors._error_checker = None
+            OpenGL.ERROR_CHECKING = False
+        except Exception:
+            pass
     robot_id = get_profile(args.robot or selected_robot())['id']
+    _install_thread_dump()
     print(f'Building {robot_id} on Genesis...', flush=True)
-    env = create_backend(args.scene if robot_id == 'openarm_v2' else 'cubes', robot_id=robot_id)
-    env.step(200)
+    host_all_raw = os.environ.get('OPENARM_HOST_ALL_SCENES', 'auto').strip().lower()
+    host_all_mode = (
+        'on' if host_all_raw in {'1', 'true', 'yes', 'on'}
+        else 'off' if host_all_raw in {'0', 'false', 'no', 'off'}
+        else 'auto'
+    )
+    initial_scene = args.scene or os.environ.get('OPENARM_SCENE') or 'cubes'
+    # In 'auto' mode: pure cubes starts fast without building SPH/SDF; starting in wine/mixed
+    # (or switching to wine/mixed once) upgrades to a unified host so all subsequent switches
+    # between cubes/wine/mixed run in-place in <0.3 s without rebuilding Genesis.
+    initial_host_all = (
+        robot_id == 'openarm_v2'
+        and (host_all_mode == 'on' or (host_all_mode == 'auto' and initial_scene in {'wine', 'mixed'}))
+    )
+    env = create_backend(
+        initial_scene if robot_id == 'openarm_v2' else 'cubes',
+        robot_id=robot_id,
+        host_all_scenes=initial_host_all,
+    )
+    env.step(20 if getattr(env, '_active_wine', False) else 60)
+    # Ask the body itself whether it answers everything the skills will drive it with, and leave the answer
+    # where a person or a port can read it. A real arm's backend is validated the same way.
+    # A measurement harness, not a feature: bias what the planner reads so "would this survive a real camera?"
+    # becomes a number. Loud on purpose - a harness that quietly lies to its own controller is worse than none.
+    _perception_mm = os.environ.get('OPENARM_PERCEPTION_ERROR_MM')
+    if _perception_mm:
+        try:
+            from backend.app.simulation import perception
+            installed = perception.install(env, float(_perception_mm) / 1000.,
+                                           seed=int(os.environ.get('OPENARM_PERCEPTION_SEED', '0')))
+            print(f'PERCEPTION BIAS INSTALLED: {installed["error_m"]*1000:.1f} mm '
+                  f'(seed {installed["seed"]}); verification still reads the truth', flush=True)
+        except Exception as error:
+            print(f'Perception bias could not be installed: {type(error).__name__}: {error}', flush=True)
+    try:
+        from backend.app.simulation import conformance
+        problems = conformance.check(env)
+        report = {'robot_id': robot_id, 'scene': env.scene_profile, 'problems': problems,
+                  'contract_operations': len(conformance.describe())}
+        path = os.environ.get('SIM_AGENT_CONFORMANCE_OUT', '/tmp/sim-agent-conformance.json')
+        with open(path, 'w') as handle:
+            json.dump(report, handle, ensure_ascii=False, indent=2)
+        print(f'Body conformance: {len(problems)} problem(s) -> {path}', flush=True)
+        for problem in problems[:6]:
+            print(f'  {problem["operation"]}: {problem["problem"]} {problem["detail"]}', flush=True)
+    except Exception as error:  # a conformance failure must never stop the cell from running
+        print(f'Body conformance could not run: {type(error).__name__}: {error}', flush=True)
     executor = make_executor(env)
     active_id = None
     last_publish = 0.0
-    last_control = 0.0
     last_viewer_refresh = 0.0
     stop_cache = False
     scene_has_tasks = False
 
+    import threading
+
+    _state_post_lock = threading.Lock()
+    _state_post_pending: dict | None = None
+    _state_post_cond = threading.Condition(_state_post_lock)
+    _ownership_lost = False
+
+    def _control_and_state_worker():
+        nonlocal stop_cache, _state_post_pending, _ownership_lost
+        bg_client = httpx.Client(base_url=args.backend_url, timeout=1.0)
+        last_poll = 0.0
+        try:
+            while True:
+                payload = None
+                with _state_post_cond:
+                    if _state_post_pending is None:
+                        _state_post_cond.wait(timeout=0.15)
+                    if _state_post_pending is not None:
+                        payload = _state_post_pending
+                        _state_post_pending = None
+                if payload is not None:
+                    try:
+                        resp = bg_client.post('/api/genesis/state', json=payload)
+                        resp.raise_for_status()
+                    except httpx.HTTPStatusError as exc:
+                        if exc.response.status_code == 409:
+                            _ownership_lost = True
+                    except httpx.TransportError:
+                        pass
+                tid = active_id
+                now = time.monotonic()
+                if tid and now - last_poll >= 0.25:
+                    try:
+                        stop_cache = bool(bg_client.get(f'/api/genesis/control/{tid}', timeout=0.5).json().get('stop', False))
+                        last_poll = now
+                    except httpx.TransportError:
+                        pass
+        finally:
+            bg_client.close()
+
+    threading.Thread(target=_control_and_state_worker, name='genesis-broker-sync', daemon=True).start()
+
     def publish(event=None, force=False, **payload):
-        nonlocal last_publish
+        nonlocal last_publish, _state_post_pending
+        if _ownership_lost:
+            raise RuntimeError('Another viewer took ownership; stopping this simulation')
         if not force and time.monotonic() - last_publish < .75:
             return
         body = {'viewer_id': viewer_id, 'task_id': active_id, 'provider': planner.configured_provider,
                 'world_state': build_world_state(env), **payload}
         if event:
             body['event'] = event
+        last_publish = time.monotonic()
+        if not force:
+            with _state_post_cond:
+                _state_post_pending = body
+                _state_post_cond.notify()
+            return
         try:
             response = client.post('/api/genesis/state', json=body)
             response.raise_for_status()
-            last_publish = time.monotonic()
         except httpx.HTTPStatusError as exc:
             if exc.response.status_code == 409:
                 raise RuntimeError('Another viewer took ownership; stopping this simulation') from None
         except httpx.TransportError:
             pass
 
-    def should_stop():
-        nonlocal last_control, stop_cache, last_viewer_refresh
+    def should_stop(refresh_viewer: bool = True):
+        nonlocal last_viewer_refresh
         # Private IK/collision searches can run without advancing physics.
         # Pump the native window on the same main thread while they work.
-        if time.monotonic()-last_viewer_refresh>.05:
+        now = time.monotonic()
+        if refresh_viewer and now - last_viewer_refresh > .016:
             env.refresh_viewer()
-            last_viewer_refresh=time.monotonic()
-        if active_id and time.monotonic() - last_control > .25:
+            last_viewer_refresh = now
+        if active_id:
             publish()
-            try:
-                stop_cache = client.get(f'/api/genesis/control/{active_id}', timeout=.5).json().get('stop', False)
-                last_control = time.monotonic()
-            except httpx.TransportError:
-                pass
         return stop_cache
 
     def emit(event, **payload):
@@ -114,41 +234,62 @@ def main() -> None:
     def observe_step():
         # SPH can make a 0.4s simulated gripper wait take many wall-clock seconds.
         # Keep the lease/control responsive even inside env.step(large_count).
-        if active_id and should_stop():
+        # scene.step() already updates the visualizer, so avoid a redundant refresh_viewer().
+        should_stop(refresh_viewer=False)
+        if active_id and stop_cache:
             raise InterruptedError('Task stopped between physics steps')
 
     env.step_observer = observe_step
     env.planning_pulse=should_stop
 
-    def prepare_scene(profile):
-        nonlocal env, executor, last_publish
-        if profile == env.scene_profile:
+    #: Set when a person picked the scene; from then on an instruction may only rebuild the world if the
+    #: current scene cannot host it (the objects it needs are missing).
+    explicit_scene = None
+
+    def prepare_scene(profile, *, user_selected: bool = False):
+        nonlocal env, executor, last_publish, scene_has_tasks
+        if profile == env.scene_profile and not user_selected:
             return
         state = executor.world_state()
         if any(state['robot'][side + '_arm']['held_object'] for side in ('left', 'right')):
             raise PlannerProviderError('SCENE_BUSY', 'Place the held object or reset before changing the scene')
-        if scene_has_tasks:
+        can_in_place = getattr(env, 'supports_scene_switch', lambda _: False)(profile)
+        if can_in_place:
+            publish('scene_preparing', force=True, status='PREPARING_SCENE', detail='Switching to ' + profile + ' scene')
+            env.switch_scene(profile)
+            executor.reset_context()
+            scene_has_tasks = False
+            env.step(20)
+            last_publish = 0.
+            publish('scene_ready', force=True, status='EXECUTING' if user_selected else 'PLANNING', detail=None)
+            return
+        if scene_has_tasks and not user_selected:
             raise PlannerProviderError('SCENE_CHANGE_REQUIRED',
                 '現在の作業結果を維持しています。新しい指示のためにシーンを作り直しません。別のシーンは起動時に --scene で選択してください。')
+        rebuild_host_all = (
+            getattr(env, 'robot_id', 'openarm_v2') == 'openarm_v2'
+            and host_all_mode != 'off'
+        )
         publish('scene_preparing', force=True, status='PREPARING_SCENE', detail='Preparing ' + profile + ' scene')
         client.post('/api/genesis/register', json={'viewer_id': viewer_id, 'provider': planner.configured_provider}).raise_for_status()
         env.close()
         try:
-            env = create_backend(profile)
+            env = create_backend(profile, host_all_scenes=rebuild_host_all)
         except Exception:
             import genesis as gs
             gs.destroy()
-            env = create_backend('cubes')
+            env = create_backend('cubes', host_all_scenes=(host_all_mode == 'on'))
             env.step_observer = observe_step
             executor = make_executor(env)
             publish(force=True)
             raise
         executor = make_executor(env)
+        scene_has_tasks = False
         env.step_observer = observe_step
         env.planning_pulse=should_stop
-        env.step(200)
+        env.step(20 if getattr(env, '_active_wine', False) else 60)
         last_publish = 0.
-        publish('scene_ready', force=True, status='PLANNING', detail=None)
+        publish('scene_ready', force=True, status='EXECUTING' if user_selected else 'PLANNING', detail=None)
 
     def prepare_robot(robot_id):
         nonlocal env, executor, last_publish, scene_has_tasks
@@ -165,11 +306,11 @@ def main() -> None:
         previous_scene = env.scene_profile
         env.close()
         try:
-            env = create_backend('cubes', robot_id=robot_id)
+            env = create_backend('cubes', robot_id=robot_id, host_all_scenes=(host_all_mode == 'on' and robot_id == 'openarm_v2'))
         except Exception:
             import genesis as gs
             gs.destroy()
-            env = create_backend(previous_scene, robot_id=current_id)
+            env = create_backend(previous_scene, robot_id=current_id, host_all_scenes=(host_all_mode == 'on' and current_id == 'openarm_v2'))
             executor = make_executor(env)
             env.step_observer = observe_step
             publish(force=True)
@@ -178,7 +319,7 @@ def main() -> None:
         scene_has_tasks = False
         env.step_observer = observe_step
         env.planning_pulse=should_stop
-        env.step(200)
+        env.step(60)
         remember_selection(robot_id)
         last_publish = 0.
         publish('robot_ready', force=True, status='EXECUTING', detail=None)
@@ -210,22 +351,66 @@ def main() -> None:
                 time.sleep(.1)
                 continue
             if not command.get('action'):
-                env.step(5)
-                time.sleep(.04)
+                if getattr(env, '_active_wine', False):
+                    now_idle = time.monotonic()
+                    if now_idle - getattr(env, '_last_idle_wine_step', 0.0) >= .25:
+                        env.step(1)
+                        env._last_idle_wine_step = now_idle
+                    time.sleep(.05)
+                else:
+                    env.step(2)
+                    time.sleep(.016)
                 continue
             active_id = command['task_id']
-            stop_cache, last_control = False, 0.0
+            stop_cache = False
             body = {'viewer_id': viewer_id, 'task_id': active_id, 'instruction': command.get('instruction')}
             try:
                 if should_stop():
                     body.update(success=False, status='STOPPED')
                 elif command['action'] == 'reset':
                     publish('scene_preparing',force=True,status='PREPARING_SCENE',detail='Sampling reachable desk positions')
-                    env.reset(randomize=bool(command.get('randomize')),seed=command.get('seed'),
-                              shuffle_sides=command.get('shuffle_sides',True))
-                    executor.reset_context()
-                    scene_has_tasks = False
-                    env.step(200)
+                    # A layout every arm must be able to reach at least one object in. Measured 2026-11-10: 6,971 of
+                    # 7,312 rejected approach routes were IK failures, i.e. the object was out of reach for the arm
+                    # that had to grasp it - so the layout is checked here, before a task is ever planned on it.
+                    from backend.app.planning.capability_queries import layout_grasp_admission
+                    seed = command.get('seed')
+                    admission = None
+                    attempts = 0
+                    _admission_started = time.monotonic()
+                    for attempts in range(1, 6):
+                        env.reset(randomize=bool(command.get('randomize')), seed=seed if seed is None else seed + attempts - 1,
+                                  shuffle_sides=command.get('shuffle_sides', True))
+                        executor.reset_context()
+                        scene_has_tasks = False
+                        if not command.get('randomize'):
+                            break
+                        # Default off: the deep check costs ~90 s per reset (measured), which is right for building a
+                        # corpus and wrong for interactive use. `OPENARM_ADMISSION=deep|ik|off`.
+                        # `off` (default) | `ik` | `cheap` | `waypoints` (IK over the route waypoints, no
+                        # clearance sweep) | `deep` (full screened routes, ~89 s per reset).
+                        mode = os.environ.get('OPENARM_ADMISSION', 'off')
+                        if mode == 'off':
+                            break
+                        try:
+                            admission = layout_grasp_admission(env, getattr(executor, 'controller', None),
+                                                               deep=(mode != 'ik'))
+                        except Exception as error:  # an admission is advice, not a step: never fail the reset
+                            admission = {'admitted': None, 'error': f'{type(error).__name__}: {error}'}
+                            print(f'Layout admission unavailable: {admission["error"]}', flush=True)
+                        body['admission_seconds'] = round(time.monotonic() - _admission_started, 1)
+                        if admission.get('admitted') is not False:
+                            break
+                        publish('scene_preparing', force=True, status='PREPARING_SCENE',
+                                detail=f'Resampling: an object was out of reach (attempt {attempts})')
+                    env.step(20 if getattr(env, '_active_wine', False) else 60)
+                    # `verification` is what the API record keeps, so the layout decision travels there.
+                    body['verification'] = {**(body.get('verification') or {}), 'goal_type': 'scene_reset',
+                                            'randomization': env.spawn_validation.get('randomization'),
+                                            'admission': admission,
+                                            'admission_attempts': attempts,
+                                            'admission_seconds': round(time.monotonic() - _admission_started, 1)}
+                    if seed is not None:
+                        body['seed'] = seed + attempts - 1
                     body.update(success=True, verification={'success': True, 'goal_type': 'scene_reset',
                         'randomization':env.spawn_validation.get('randomization')}, final_world_state=build_world_state(env))
                 elif command['action'] == 'diagnose_pinch':
@@ -253,19 +438,36 @@ def main() -> None:
                     body.update(success=all(row['success'] for row in rows), verification={'success': True,
                         'goal_type': 'pinch_diagnostic', 'observer': command.get('observer') is not False,
                         'rows': rows}, final_world_state=build_world_state(env))
+                elif command['action'] == 'select_scene':
+                    prepare_scene(command['scene'], user_selected=True)
+                    explicit_scene = command['scene']
+                    body.update(success=True, verification={'success': True, 'goal_type': 'scene_selection',
+                                                            'scene': env.scene_profile},
+                                final_world_state=build_world_state(env))
                 elif command['action'] == 'select_robot':
                     prepare_robot(command['robot_id'])
                     body.update(success=True, verification={'success': True, 'goal_type': 'robot_selection', 'robot_id': command['robot_id']},
                                 final_world_state=build_world_state(env))
                 else:
                     if getattr(env, 'robot_id', 'openarm_v2') == 'openarm_v2':
-                        prepare_scene(scene_for_instruction(command['instruction'], env.scene_profile))
+                        from backend.app.simulation import scenes as scene_registry
+                        wanted = scene_for_instruction(command['instruction'], env.scene_profile)
+                        if wanted == env.scene_profile:
+                            pass
+                        elif explicit_scene and scene_registry.hosts(env.scene_profile, wanted):
+                            # The chosen scene already has what this instruction needs: keep it.
+                            publish('scene_kept', force=True,
+                                    detail=f'{env.scene_profile} already hosts this instruction')
+                        else:
+                            prepare_scene(wanted)
                     if command.get('randomize'):
                         publish('scene_preparing',force=True,status='PREPARING_SCENE',detail='Sampling reachable desk positions')
                         env.reset(randomize=True,seed=command.get('seed'),shuffle_sides=command.get('shuffle_sides',True))
                         executor.reset_context()
                         scene_has_tasks = False
-                        env.step(200)
+                        env.step(20 if getattr(env, '_active_wine', False) else 60)
+                    if command.get('ollama_model'):
+                        planner.set_local_model(command['ollama_model'])
                     publish('planning', force=True, status='PLANNING')
                     agent = TaskAgent(executor,planner,
                         plan_call=lambda *a: language_call(planner.plan,*a),

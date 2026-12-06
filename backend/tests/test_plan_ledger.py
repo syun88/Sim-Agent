@@ -64,10 +64,11 @@ def test_a_skipped_model_says_which_shortcut_skipped_it(monkeypatch):
 
 
 def test_capability_mode_asks_the_model_even_when_the_rules_parse_the_sentence(monkeypatch):
+    _disable(monkeypatch)
+    expected = AgentPlanner().plan(INSTRUCTION, WORLD_STATE)  # disabled run, for its program
     _local(monkeypatch)
     monkeypatch.setenv("OPENARM_FAST_LANGUAGE", "1")
     monkeypatch.setenv("OPENARM_CAPABILITY_MODE", "1")
-    expected = AgentPlanner().plan(INSTRUCTION, WORLD_STATE)  # disabled run, for its program
     seen = []
 
     def _same(self, instruction, state, memory):
@@ -88,10 +89,11 @@ def test_capability_mode_asks_the_model_even_when_the_rules_parse_the_sentence(m
 
 def test_capability_mode_keeps_and_labels_the_deterministic_answer_when_the_model_differs(monkeypatch):
     """A model that changes the requested objects is refused, and the ledger says so."""
-    _local(monkeypatch)
-    monkeypatch.setenv("OPENARM_CAPABILITY_MODE", "1")
+    _disable(monkeypatch)
     expected = AgentPlanner().plan(INSTRUCTION, WORLD_STATE)
     other = AgentPlanner().plan(OTHER, WORLD_STATE)
+    _local(monkeypatch)
+    monkeypatch.setenv("OPENARM_CAPABILITY_MODE", "1")
 
     monkeypatch.setattr(AgentPlanner, "_ai_plan",
                         lambda self, i, s, m: {"payload": other.program, "raw": "model"})

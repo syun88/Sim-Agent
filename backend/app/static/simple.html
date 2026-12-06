@@ -20,6 +20,10 @@
 <p class="muted">元のメッシュを参照し、机のシーン・関節構成・IK設定を生成します。</p></details>
 <div id="jointControls" class="row" hidden><select id="jointSelect" aria-label="関節"></select><input id="jointAngle" type="number" value="5" step="1" aria-label="目標角度" style="width:75px">度 <button id="moveJoint">関節を動かす</button></div>
 </section>
+<section class="panel"><h2>LLM MODEL</h2>
+<div class="row"><select id="modelSelect" aria-label="推論モデル"></select><button id="switchModel">モデルを切り替える</button></div>
+<p id="modelInfo" class="muted">ローカル推論モデル（Ollama）</p>
+</section>
 <section class="panel"><label for="instruction">やってほしいこと</label>
 <textarea id="instruction" maxlength="2000">右手で青いキューブを取って左手に渡して左側の赤いキューブの上に乗せて</textarea>
 <div class="row examples" id="examples"></div>
@@ -35,11 +39,54 @@
 const $=id=>document.getElementById(id);
 let currentTaskId=null, polling=false, shownPlan='', robotCatalog=[], activeRobot='openarm_v2', isBusy=false,lastRandomization=null;
 const arm={left:'左手',right:'右手'}, object={red_cube:'赤いキューブ',blue_cube:'青いキューブ',wine_bottle:'ワインボトル',wine_glass:'グラス'}, target={blue_zone:'青いゾーン',green_zone:'緑のゾーン',left_side:'左側',right_side:'右側',center:'中央',wine_glass:'グラス'};
+// Labels come from the scene catalog, so an object added there shows up here without editing this file.
+// Scene selector: the list comes from /api/scenes, so a new scene is data, not a UI edit.
+fetch('/api/scenes').then(r=>r.json()).then(d=>{
+  const bar=document.createElement('section');
+  bar.className='panel';
+  bar.innerHTML='<h2>SCENE</h2><div class="row"><select id="sceneSelect" aria-label="シーン"></select><span id="sceneState" class="muted" style="align-self:center"></span></div>';
+  const mainEl=document.querySelector('main');
+  const conn=document.getElementById('connection');
+  mainEl.insertBefore(bar, conn.nextSibling);
+  const select=bar.querySelector('#sceneSelect');
+  for(const scene of d.scenes||[]){
+    const option=document.createElement('option');
+    option.value=scene.id; option.textContent=scene.id+' — '+scene.description;
+    option.selected=scene.id===d.active; select.appendChild(option);
+  }
+  select.onchange=async()=>{
+    const state=bar.querySelector('#sceneState');
+    const chosen=select.value;
+    state.textContent='切替中…';
+    busy(true);
+    try{
+      const r=await request('/api/scenes/select?scene='+encodeURIComponent(chosen),{method:'POST'});
+      currentTaskId=r.task_id;
+      status(`シーンを ${chosen} に切り替えています…`);
+      await poll();
+      const t=await request(`/api/tasks/${r.task_id}`);
+      if(t.status==='SUCCEEDED'){
+        state.textContent=`現在: ${chosen}`;
+        await refresh();
+      }else{
+        state.textContent=`切替失敗: ${t.detail??t.status}`;
+      }
+    }catch(e){
+      state.textContent='失敗: '+e.message;
+      status(e.message,'bad');
+      busy(false);
+    }
+  };
+}).catch(()=>{});
+fetch('/api/catalog').then(r=>r.json()).then(c=>{
+  for(const e of c.objects||[]) if(e.label&&e.label.ja){object[e.id]=e.label.ja;}
+  for(const e of c.zones||[]) if(e.label&&e.label.ja){target[e.id]=e.label.ja;}
+}).catch(()=>{});
 const op={pick:'掴んで持つ',handover:'渡す',place:'置く',approach:'近づく',move:'動かす',open:'開く',close:'閉じる',home:'ホームに戻す',throw:'上に投げる',pour:'注ぐ',joint:'関節を動かす'};
-const relation={on:'上に重ねる',left_of:'左隣に置く',right_of:'右隣に置く',front_of:'手前に置く',behind:'奥に置く',near:'そばに置く'};
+const relation={on:'上に重ねる',in:'中に入れる',left_of:'左隣に置く',right_of:'右隣に置く',front_of:'手前に置く',behind:'奥に置く',near:'そばに置く'};
 function volume(value){if(!Number.isFinite(value))return '不明';if(value===0)return '0';if(value>0&&value<0.0001)return '0.0001未満';return String(Number(value.toFixed(4)));}
 function status(text,tone=''){$('status').className=`status ${tone}`;$('status').textContent=text;}
-function busy(value){isBusy=value;for(const id of ['execute','reset','randomize','robotSelect','switchRobot','urdfFolder','importRobot','jointSelect','jointAngle','moveJoint','randomSeed','shuffleSides'])$(id).disabled=value;$('replayRandom').disabled=value||!lastRandomization;$('moveJoint').disabled=value||$('robotSelect').value!==activeRobot||!$('jointSelect').options.length;$('stop').disabled=!value||!currentTaskId;}
+function busy(value){isBusy=value;for(const id of ['execute','reset','randomize','sceneSelect','robotSelect','switchRobot','urdfFolder','importRobot','jointSelect','jointAngle','moveJoint','randomSeed','shuffleSides']){const el=$(id);if(el)el.disabled=value;}$('replayRandom').disabled=value||!lastRandomization;$('moveJoint').disabled=value||$('robotSelect').value!==activeRobot||!$('jointSelect').options.length;$('stop').disabled=!value||!currentTaskId;}
 async function request(path,options){const r=await fetch(path,options);const data=await r.json();if(!r.ok)throw Error(typeof data.detail==='string'?data.detail:JSON.stringify(data.detail));return data;}
 function drawTask(t){
  $('agentPanel').hidden=!t.agent_trace?.length;
@@ -60,17 +107,17 @@ async function poll(){
  if(polling)return;polling=true;
  try{while(currentTaskId){
   try{const t=await request(`/api/tasks/${currentTaskId}`);drawTask(t);
-   if(['SUCCEEDED','FAILED','STOPPED'].includes(t.status)){const failure=t.skills?.find(s=>!s.success);status(t.status==='SUCCEEDED'?'作業が完了し、計測値から目標達成を確認しました。':t.status==='STOPPED'?'停止しました。現在の物体の状態を保っています。':`作業を完了できませんでした。\n${failure?.detail??t.detail??t.verification?.failure_category??'目標の状態を確認できませんでした。'}`,t.status==='SUCCEEDED'?'ok':'bad');currentTaskId=null;break;}
+   if(['SUCCEEDED','FAILED','STOPPED'].includes(t.status)){const failure=t.skills?.find(s=>!s.success);status(t.status==='SUCCEEDED'?(t.verification?.goal_type==='scene_selection'?`シーンを ${t.verification.scene} に切り替えました。`:t.verification?.goal_type==='state_query'?(t.answer??t.detail??'現在の状態を確認しました。'):'作業が完了し、計測値から目標達成を確認しました。'):t.status==='STOPPED'?'停止しました。現在の物体の状態を保っています。':`作業を完了できませんでした。\n${failure?.detail??t.detail??t.verification?.failure_category??'目標の状態を確認できませんでした。'}`,t.status==='SUCCEEDED'?'ok':'bad');currentTaskId=null;break;}
    const labels={QUEUED_FOR_GENESIS_VIEWER:'Genesisの受付を待っています',PREPARING_SCENE:'作業用のシーンを準備しています',PLANNING:'指示を解釈しています',REPLANNING:'現在の物体と手の状態から残りの手順を更新しています',VALIDATING:'作業の整合性を確認しています',EXECUTING:'作業を実行しています',VERIFYING:'物体の位置と接触を確認しています',HOMING:'配置を維持して空の腕をホームへ戻しています',STOP_REQUESTED:'停止を要求しています'};status(`${labels[t.status]??t.status}${t.step?'\n'+(arm[t.step.arm]??'')+' · '+t.step.skill:''}`);
   }catch(e){status('通信を再試行しています: '+e.message,'bad');}
-  await new Promise(r=>setTimeout(r,400));
+  await new Promise(r=>setTimeout(r,250));
  }}finally{polling=false;busy(false);loadRobots();}
 }
 async function submit(){const text=$('instruction').value.trim();if(text.length<3){status('指示を3文字以上で入力してください。','bad');return;}busy(true);shownPlan='';$('planPanel').hidden=true;$('verification').textContent='';status('指示を送信しています…');try{const t=await request('/api/tasks',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({instruction:text})});currentTaskId=t.task_id;busy(true);poll();}catch(e){status(e.message,'bad');busy(false);}}
 async function reset(randomize,replay=false){busy(true);try{const seed=replay?lastRandomization?.seed:$('randomSeed').value.trim();const shuffle=replay?lastRandomization.shuffle_sides:$('shuffleSides').checked;const query=new URLSearchParams({randomize:String(randomize),shuffle_sides:String(shuffle)});if(randomize&&seed!==''&&seed!=null){const n=Number(seed);if(!Number.isInteger(n)||n<0||n>4294967295)throw Error('シードは0〜4294967295の整数を指定してください。');query.set('seed',String(n));}const t=await request(`/api/scene/reset?${query}`,{method:'POST'});currentTaskId=t.task_id;status(randomize?`手が届く配置を探索しています。シード: ${t.seed}`:'初期化を受け付けました。Genesisの完了を待っています。');busy(true);poll();}catch(e){status(e.message,'bad');busy(false);}}
 $('replayRandom').onclick=()=>reset(true,true);
 function drawRandomization(r){if(!r?.enabled){if(!lastRandomization){$('randomizationInfo').textContent='キューブ配置は、手が届く範囲から選びます。シード指定で再現できます。';$('replayRandom').disabled=true;}return;}lastRandomization={...r,robot_id:r.robot_id??activeRobot};$('randomizationInfo').textContent=`直前のランダム配置シード: ${r.seed} / 色の左右シャッフル: ${r.shuffle_sides?'あり':'なし'}。空欄で「配置を変えて初期化」を押すと新しい配置になります。`;$('replayRandom').disabled=isBusy;}
-async function refresh(){try{const h=await request('/api/health');$('connection').textContent=`Genesis · ${h.robot} · ${h.viewer_online?'接続中':h.viewer_starting?'シーンを準備中':'ビューアーの起動を待っています'} · ${h.provider}`;if(h.viewer_online){const w=await request('/api/scene');if(lastRandomization&&lastRandomization.robot_id!==w.robot.type){lastRandomization=null;$('replayRandom').disabled=true;}drawRandomization({...w.spawn_validation?.randomization,robot_id:w.robot.type});$('world').replaceChildren();for(const side of ['left','right']){const d=document.createElement('div');d.textContent=`${arm[side]}: ${object[w.robot[side+'_arm'].held_object]??'持っている物体なし'}`;$('world').append(d);}for(const o of w.objects??[]){const d=document.createElement('div');d.textContent=`${object[o.id]??o.id}: (${o.position.map(v=>Number(v).toFixed(3)).join(', ')}) m`;$('world').append(d);}if(w.fluid){const d=document.createElement('div');d.textContent=`ワイン: ボトル ${volume(w.fluid.bottle_ml)} mL / グラス ${volume(w.fluid.glass_ml)} mL / 空中 ${volume(w.fluid.in_flight_ml)} mL / こぼれ合計 ${volume(w.fluid.spilled_ml)} mL`;$('world').append(d);}}}catch{$('connection').textContent='サーバーに接続できません。起動を確認しています。';}}
+async function refresh(){try{const h=await request('/api/health');$('connection').textContent=`Genesis · ${h.robot} · ${h.viewer_online?'接続中':h.viewer_starting?'シーンを準備中':'ビューアーの起動を待っています'} · ${h.provider}`;if(h.viewer_online){const w=await request('/api/scene');if(!isBusy&&w.scene_profile&&$('sceneSelect')){$('sceneSelect').value=w.scene_profile;if($('sceneState'))$('sceneState').textContent=`現在: ${w.scene_profile}`;}if(lastRandomization&&lastRandomization.robot_id!==w.robot.type){lastRandomization=null;$('replayRandom').disabled=true;}drawRandomization({...w.spawn_validation?.randomization,robot_id:w.robot.type});$('world').replaceChildren();for(const side of ['left','right']){const d=document.createElement('div');d.textContent=`${arm[side]}: ${object[w.robot[side+'_arm'].held_object]??'持っている物体なし'}`;$('world').append(d);}for(const o of w.objects??[]){const d=document.createElement('div');d.textContent=`${object[o.id]??o.id}: (${o.position.map(v=>Number(v).toFixed(3)).join(', ')}) m`;$('world').append(d);}if(w.fluid){const d=document.createElement('div');d.textContent=`ワイン: ボトル ${volume(w.fluid.bottle_ml)} mL / グラス ${volume(w.fluid.glass_ml)} mL / 空中 ${volume(w.fluid.in_flight_ml)} mL / こぼれ合計 ${volume(w.fluid.spilled_ml)} mL`;$('world').append(d);}}}catch{$('connection').textContent='サーバーに接続できません。起動を確認しています。';}}
 function showRobot(){
  const r=robotCatalog.find(item=>item.id===$('robotSelect').value);if(!r)return;
  $('robotInfo').replaceChildren();const text=document.createElement('span');
@@ -87,5 +134,7 @@ $('switchRobot').onclick=async()=>{busy(true);status('ロボットと作業シ�
 $('moveJoint').onclick=()=>{$('instruction').value=`${$('jointSelect').value} を ${$('jointAngle').value} 度にして`;submit();};
 $('execute').onclick=submit;$('stop').onclick=async()=>{if(currentTaskId){await request(`/api/tasks/${currentTaskId}/stop`,{method:'POST'});status('停止を要求しました。');}};$('reset').onclick=()=>reset(false);$('randomize').onclick=()=>reset(true);
 for(const [label,text] of [['赤の上に重ねる','右手で青いキューブを取って左手に渡して左側の赤いキューブの上に乗せて'],['上に投げる','右手で青いキューブを上に投げて'],['ワインを注ぐ','ワインをグラスに20ml注いで'],['まず掴む','右手で青いキューブを掴んで'],['受け渡して置く','右手で青を取って左手に渡して左側に置く'],['2つを順番に置く','赤を青いゾーンに置いて、青を緑のゾーンに置いて'],['曖昧な指示','青いやつを右で拾って、空いてるほうの手にパスして、そっちの端に置いといて']]){const b=document.createElement('button');b.textContent=label;b.onclick=()=>{$('instruction').value=text;};$('examples').append(b);}
-loadRobots();refresh();setInterval(refresh,1500);
+async function loadModels(){try{const res=await request('/api/config/models');const installed=new Set(res.installed??[]);$('modelSelect').replaceChildren();for(const name of res.available){const o=document.createElement('option');o.value=name;o.textContent=(res.ollama_online&&!installed.has(name))?`${name} (未取得)`:name;if(name===res.current)o.selected=true;$('modelSelect').append(o);}$('modelInfo').textContent=!res.ollama_online?`現在選択中: ${res.current}（Ollama未接続）`:installed.has(res.current)?`現在選択中: ${res.current}`:`現在選択中: ${res.current}（未取得: ollama pull ${res.current}）`;}catch(e){console.error(e);}}
+$('switchModel').onclick=async()=>{const chosen=$('modelSelect').value;try{await request('/api/config/model',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model:chosen})});status(`モデルを ${chosen} に切り替えました。`,'ok');await loadModels();}catch(e){status(e.message,'bad');}};
+loadRobots();loadModels();refresh();setInterval(refresh,1500);
 </script></body></html>

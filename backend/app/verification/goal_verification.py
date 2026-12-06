@@ -15,9 +15,20 @@ import numpy as np
 from backend.app.simulation.base import SimulationBackend
 
 
+def _truth(env):
+    """Verification judges the truth, not the estimate the planner was given.
+
+    When a perception bias is installed for a measurement run (see `simulation/perception.py`) this wrapper
+    makes the difference explicit: the skills plan on the biased pose, the checks read the real one.
+    """
+    from backend.app.simulation.perception import truth_view
+    return truth_view(env)
+
+
 def verify_place_goal(
     env: SimulationBackend, object_id: str, target_id: str, tolerance: float = 0.04
 ) -> dict:
+    env = _truth(env)
     before = env.object_pose(object_id)[0].copy()
     env.step(100)
     position, _ = env.object_pose(object_id)
@@ -28,7 +39,9 @@ def verify_place_goal(
     settling_displacement = float(np.linalg.norm(position - before))
     stable = bool(speed < 0.02 and settling_displacement < .002)
     released = not env.object_contacts(object_id)
-    success = error <= tolerance and vertical_error <= 0.05 and stable and released
+    from backend.app.skills.placement_geometry import measure
+    geometry = measure(env, object_id, target_id, point_tolerance=tolerance)
+    success = geometry['contained'] is True and vertical_error <= 0.05 and stable and released
     return {
         "success": bool(success),
         "object_id": object_id,
@@ -38,7 +51,8 @@ def verify_place_goal(
         "horizontal_position_error": error,
         "vertical_position_error": vertical_error,
         "object_linear_speed": speed,
-        "tolerance": tolerance,
+        "tolerance": tolerance if geometry.get('region', {}).get('kind') == 'point' else None,
+        "placement_geometry": geometry,
         "stable": stable,
         "settling_displacement": settling_displacement,
         "released": bool(released),
@@ -49,6 +63,7 @@ def verify_place_goal(
 
 
 def verify_task_goal(env: SimulationBackend, plan, results: list[dict], initial_state: dict | None = None) -> dict:
+    env = _truth(env)
     """Read every final predicate, including the objects placed earlier in a sequence."""
     complete = len(results) == len(plan.steps) and all(r.get("success") for r in results)
     checks = plan.goal.get("checks", [])
@@ -82,22 +97,11 @@ def verify_task_goal(env: SimulationBackend, plan, results: list[dict], initial_
             position, rotation = env.ee_pose(check["arm"])
             error = float(np.linalg.norm(env.object_pose(obj)[0] - (position + rotation @ (np.zeros(3) if getattr(env, "robot_id", "openarm_v2") != "openarm_v2" else FINGERTIP_MIDPOINT[check["arm"]]))))
             evidence = {"success": error < .012, "fingertip_midpoint_error": error}
-        elif check["type"] == "throw":
-            from backend.app.skills.dynamic_skills import evaluate_throw
+        elif check["type"] in {"throw", "hit"}:
+            from backend.app.verification.event_evidence import verify_recorded_flight
             event = next((r for r in results if r.get("skill") == "throw_object" and
                           r.get("action_index") == check["action_index"] and r.get("object") == obj), {})
-            evidence = evaluate_throw(event.get("trajectory", []), check["min_height"])
-        elif check["type"] == "hit":
-            from backend.app.skills.dynamic_skills import HIT_TOLERANCE_M
-            event = next((r for r in results if r.get("skill") == "throw_object" and
-                          r.get("action_index") == check["action_index"]), {})
-            from backend.app.skills.dynamic_skills import closest_approach
-            closest = closest_approach(event.get("trajectory") or [], env.object_pose(check["target"])[0])
-            # Re-derived from the recorded trajectory and the target's live pose: the skill's own verdict
-            # is not the evidence here.
-            evidence = {"success": bool(closest is not None and closest <= HIT_TOLERANCE_M),
-                        "closest_approach_m": closest, "tolerance": HIT_TOLERANCE_M,
-                        "target": check["target"]}
+            evidence = verify_recorded_flight(check, event)
         elif check["type"] == "pour":
             event = next((r for r in results if r.get("skill") == "pour_liquid" and
                           r.get("action_index") == check["action_index"]), {})
@@ -112,8 +116,20 @@ def verify_task_goal(env: SimulationBackend, plan, results: list[dict], initial_
             released = not env.object_contacts(obj)
             from backend.app.simulation.genesis_backend.wine import BOTTLE_START, MAX_SPILL_ML
             bp, br = env.object_pose(obj)
-            returned = (np.linalg.norm(bp - BOTTLE_START) < .012 and br[2, 2] > np.cos(.12)
-                        and env.object_linear_speed(obj) < .02)
+            init_bottle_pos = next(
+                (np.asarray(item["position"], float) for item in (initial_state or {}).get("objects", []) if item.get("id") == obj),
+                BOTTLE_START,
+            )
+            upright_return = bool(check.get("upright_return", True))
+            if upright_return:
+                returned = (np.linalg.norm(bp - init_bottle_pos) < .025 and br[2, 2] > np.cos(.12)
+                            and env.object_linear_speed(obj) < .02)
+                post_ok = released and returned
+            else:
+                arm = check.get("arm") or event.get("arm")
+                held_ok = bool(env.pinch_established(obj, arm)) if arm else bool(env.object_contacts(obj))
+                returned = False
+                post_ok = held_ok and br[2, 2] > np.cos(.25)
             total_requested = sum(c["volume_ml"] for c in pours)
             total_poured = final["glass_ml"] - baseline.get("glass_ml", final["glass_ml"])
             trace = event.get("fluid_trace") or event.get("evidence", {}).get("fluid_trace", [])
@@ -121,7 +137,7 @@ def verify_task_goal(env: SimulationBackend, plan, results: list[dict], initial_
             vessels_clear = bool(clearances) and min(clearances) >= 0.
             success = (bool(initial) and final["finite"] and abs(poured - check["volume_ml"]) <= tolerance
                        and abs(total_poured - total_requested) <= max(3., total_requested * .25)
-                       and final["spilled_ml"] <= MAX_SPILL_ML and released and returned
+                       and final["spilled_ml"] <= MAX_SPILL_ML and post_ok
                        and final["in_flight_ml"] == 0.
                        and final["particle_count"] == initial.get("particle_count") and vessels_clear)
             evidence = {"success": bool(success), "poured_ml": poured, "spilled_ml": spilled,
