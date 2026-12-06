@@ -533,7 +533,8 @@ class BodyExecutor:
 
         target_base_rot = ee_rot_upright if constraint.freedom.upright_only else rot_now
 
-        if constraint.relation != "in":
+        is_object_target = target in self._object_names()
+        if constraint.relation != "in" or is_object_target:
             requested = np.asarray(
                 relative_destination(self.env, obj, target, constraint.relation, arm, constraint.distance_cm),
                 dtype=float,
@@ -592,7 +593,7 @@ class BodyExecutor:
         desired_obj, sol_dest = chosen
 
         used_vertical_descent = False
-        if constraint.relation == "on":
+        if constraint.relation == "on" or (constraint.relation == "in" and is_object_target):
             for hover_dz in (0.045, 0.032):
                 hover_pos = desired_obj + np.array([0.0, 0.0, hover_dz])
                 sol_hover = solve_minimal_ik(
@@ -1801,7 +1802,8 @@ class BodyExecutor:
         place_arm = goal.receiver or self._choose_arm_for_target(target)
 
         # Check if pick_arm can actually reach target directly with generous joint margin & clear corridor
-        if goal.relation != "in":
+        is_object_target = target in self._object_names()
+        if goal.relation != "in" or is_object_target:
             from backend.app.skills.spatial_placement import relative_destination
 
             dest_pos = np.asarray(

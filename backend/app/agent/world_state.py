@@ -172,7 +172,7 @@ def build_world_state(env: SimulationBackend) -> dict:
         "support_relations": supports,
         "workspace": {"table_height_m":env.table_height,"position_unit":"m","rotation":"world_from_object"},
         "capabilities": {"navigation": base_pose is not None,
-                         "relative_placement": ["on", "left_of", "right_of", "front_of", "behind", "near"],
+                         "relative_placement": ["on", "in", "left_of", "right_of", "front_of", "behind", "near"],
                          "skills": _builtin_skills() if not imported else _imported_skills(grippers, arms, pinch_verified, has_fluid),
                          "geometry_source": "Genesis collision bounds", "grasp": env.grasp_mode},
         "grasp_mode": env.grasp_mode,

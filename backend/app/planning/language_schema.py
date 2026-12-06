@@ -19,7 +19,7 @@ def meaning_schema(state: dict) -> dict:
         branch({'type':{'const':'holding'}, 'object':{'enum':ids}, 'arm':{'enum':arms}}, ['type','object','arm']),
         branch({'type':{'const':'placement'}, 'object':{'enum':ids}, 'target':{'enum':targets}}, ['type','object','target']),
         branch({'type':{'const':'relative_placement'}, 'object':{'enum':ids}, 'target':{'enum':ids},
-                'relation':{'enum':['on','left_of','right_of','front_of','behind','near']},
+                'relation':{'enum':['on','in','left_of','right_of','front_of','behind','near']},
                 'distance_cm':{'type':'number','minimum':1,'maximum':30}}, ['type','object','target','relation'])]}
     schema = InstructionMeaning.model_json_schema()
     schema['$defs']['TaskGoal'] = goal

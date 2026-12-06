@@ -593,6 +593,76 @@ def test_universal_brain_body_modifiers_and_ops_work_across_all_actions():
     assert clear_no_ghost is True
 
 
+def test_generic_category_nouns_container_fit_and_non_cube_goal_domain(monkeypatch):
+    from backend.app.planning.agent_planner import AgentPlanner, PlannerProviderError
+    from backend.app.planning.goal_search import compile_goal_program
+    from backend.app.planning.references import allowed_category_objects
+    from backend.app.planning.task_program import TaskAction, TaskGoal, TaskProgram, compile_program
+
+    mixed_state = {
+        "objects": [
+            {"id": "red_cube", "type": "cube", "position": [0.44, 0.15, 1.032], "bounds": [[0.418, 0.128, 1.010], [0.462, 0.172, 1.054]]},
+            {"id": "blue_cube", "type": "cube", "position": [0.50, -0.22, 1.032], "bounds": [[0.478, -0.242, 1.010], [0.522, -0.198, 1.054]]},
+            {"id": "wine_bottle", "type": "bottle", "position": [0.44, 0.29, 1.091], "bounds": [[0.413, 0.263, 1.006], [0.467, 0.317, 1.216]]},
+            {"id": "wine_glass", "type": "glass", "graspable": False, "position": [0.62, 0.06, 1.006], "bounds": [[0.588, 0.028, 1.006], [0.652, 0.092, 1.149]]},
+        ],
+        "targets": [
+            {"id": "blue_zone", "position": [0.46, -0.22, 1.002]},
+            {"id": "green_zone", "position": [0.46, 0.22, 1.002]},
+            {"id": "wine_glass", "position": [0.62, 0.06, 1.149]},
+        ],
+        "robot": {"available_arms": ["left", "right"], "left_arm": {"held_object": None}, "right_arm": {"held_object": None}},
+        "workspace": {"table_height_m": 1.006},
+    }
+
+    # 1) Generic category noun unlocks matching objects without weakening specific-color rejection
+    assert allowed_category_objects("キューブをグラスにいれて", mixed_state) == {"red_cube", "blue_cube"}
+    assert allowed_category_objects("赤いキューブを左へ", mixed_state) == set()
+    assert allowed_category_objects("青いやつを右手で保持して", mixed_state) == set()
+
+    # 2) GoalDomain supports non-cube targets (wine_glass) & non-cube graspable objects (wine_bottle)
+    plan_near_glass = compile_goal_program(
+        TaskProgram(goals=[TaskGoal(type="relative_placement", object="red_cube", target="wine_glass", relation="near")]),
+        mixed_state,
+    )
+    assert any(s.skill == "move_to_object" and s.target == "wine_glass" and s.relation == "near" for s in plan_near_glass.steps)
+
+    plan_bottle = compile_goal_program(
+        TaskProgram(goals=[TaskGoal(type="placement", object="wine_bottle", target="center")]),
+        mixed_state,
+    )
+    assert any(s.skill == "move_to_target" and s.target == "center" for s in plan_bottle.steps)
+
+    # 3) Container 'in' checks real physical geometry: 44 mm cube refused cleanly for 38 mm glass,
+    #    while a 24 mm small object compiles cleanly to relation='in'
+    planner = AgentPlanner()
+    planner.enabled = planner.local_enabled = True
+    monkeypatch.setattr(
+        planner,
+        "_ai_plan",
+        lambda *args: {
+            "payload": {"goals": [{"type": "relative_placement", "object": "red_cube", "target": "wine_glass", "relation": "in"}]},
+            "raw": "cube_in_glass",
+        },
+    )
+    with pytest.raises(PlannerProviderError, match="38 mm") as exc_info:
+        planner.plan("キューブをグラスにいれて", mixed_state)
+    assert exc_info.value.category == "UNSUPPORTED_TASK"
+
+    small_state = {
+        **mixed_state,
+        "objects": [
+            *mixed_state["objects"],
+            {"id": "ice_cube", "type": "cube", "position": [0.44, 0.10, 1.018], "bounds": [[0.428, 0.088, 1.006], [0.452, 0.112, 1.030]]},
+        ],
+    }
+    plan_small_in = compile_program(
+        TaskProgram(actions=[TaskAction(op="place", object="ice_cube", target="wine_glass", relation="in")]),
+        small_state,
+    )
+    assert any(s.skill == "move_to_object" and s.target == "wine_glass" and s.relation == "in" for s in plan_small_in.steps)
+
+
 def test_brain_collapses_pick_handover_place_with_free_z_rot():
     state = {
         "objects": [

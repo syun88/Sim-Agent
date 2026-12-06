@@ -30,7 +30,7 @@ class TaskAction(BaseModel):
     arm: Literal["left", "right"] | None = None
     receiver: Literal["left", "right"] | None = None
     target: str | None = None
-    relation: Literal["on", "left_of", "right_of", "front_of", "behind", "near"] | None = None
+    relation: Literal["on", "in", "left_of", "right_of", "front_of", "behind", "near"] | None = None
     direction: Literal["up", "down", "left", "right", "forward", "back"] | None = None
     distance_cm: float | None = Field(default=None, ge=1, le=45)
     height_cm: float | None = Field(default=None, ge=1, le=10)
@@ -100,7 +100,7 @@ class TaskGoal(BaseModel):
     object: str
     arm: Literal["left", "right"] | None = None
     target: str | None = None
-    relation: Literal["on", "left_of", "right_of", "front_of", "behind", "near"] | None = None
+    relation: Literal["on", "in", "left_of", "right_of", "front_of", "behind", "near"] | None = None
     distance_cm: float | None = Field(default=None, ge=1, le=30)
 
     @model_validator(mode="after")
@@ -187,6 +187,42 @@ class InstructionMeaning(BaseModel):
         elif (self.interpretation == 'unsupported') != bool(self.error):
             raise ValueError('Only unsupported needs an error')
         return self
+
+
+def check_container_fit(obj_info: dict, target_info: dict) -> tuple[bool, str | None]:
+    """Check whether ``obj_info`` can physically fit through ``target_info``'s opening."""
+    obj_id = obj_info.get("id", "object")
+    target_id = target_info.get("id", "container")
+    bounds = obj_info.get("bounds")
+    if bounds is not None and len(bounds) == 2:
+        ext = [abs(float(bounds[1][i]) - float(bounds[0][i])) for i in range(3)]
+        obj_min_width = min(ext)
+    elif obj_info.get("type", "cube") == "cube" or str(obj_id).endswith("_cube"):
+        obj_min_width = 0.044
+    elif obj_info.get("type") == "bottle" or "bottle" in str(obj_id):
+        obj_min_width = 0.054
+    else:
+        obj_min_width = 0.030
+
+    opening_diam = target_info.get("opening_diameter_m")
+    if opening_diam is None:
+        if target_id == "wine_glass" or target_info.get("type") == "glass":
+            opening_diam = 0.038  # 2 * 0.019 m rim inner radius from GLASS_INNER_PROFILE * GLASS_SCALE
+        else:
+            tb = target_info.get("bounds")
+            if tb is not None and len(tb) == 2:
+                opening_diam = 0.75 * min(abs(float(tb[1][0]) - float(tb[0][0])), abs(float(tb[1][1]) - float(tb[0][1])))
+            else:
+                return True, None
+    opening_diam = float(opening_diam)
+    if obj_min_width >= opening_diam - 0.002:
+        return (
+            False,
+            f"PHYSICAL_FIT_ERROR: {obj_id}（幅 {obj_min_width * 1000:.0f} mm）は "
+            f"{target_id} の口径（内径 {opening_diam * 1000:.0f} mm）より大きいため物理的に中に入りません。"
+            f"{target_id} の上に乗せる、または横・前・後ろに置く指示であれば実行できます。",
+        )
+    return True, None
 
 
 def observed_holds(state: dict) -> dict[str, str | None]:
@@ -424,13 +460,15 @@ def compile_program(
                 target = discourse.get("last_target")
             if action.target is None:
                 assumptions.append(f"Action {index + 1}: unspecified placement means the {arm} side of the table")
+            if action.relation is None and target in objects and objects[target].get("type") in {"glass", "cup"}:
+                action.relation = "in"
             if action.relation:
                 if target not in objects or target == obj:
                     raise GroundingError("Relative placement needs a different known reference object")
-                if action.relation == "on" and (
-                    objects[obj].get("type", "cube") != "cube" or objects[target].get("type", "cube") != "cube"
-                ):
-                    raise GroundingError("Stacking 'on' requires two flat stackable cubes")
+                if action.relation == "in":
+                    fits, fit_err = check_container_fit(objects[obj], objects[target])
+                    if not fits:
+                        raise GroundingError(fit_err)
                 holder = owner(target)
                 if holder:
                     if holder == arm:

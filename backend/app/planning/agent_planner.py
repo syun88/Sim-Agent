@@ -9,6 +9,7 @@ import numpy as np
 
 from backend.app.models.schemas import AgentPlan
 from backend.app.planning.language_fallback import VERBS, arm_mentions, motion_distance_cm, named_objects, parse_fallback
+from backend.app.planning.references import allowed_category_objects
 from backend.app.planning.task_program import ActionProposal, GroundingError, InstructionMeaning, TABLE_TARGETS, TaskProgram, compile_program
 from backend.app.planning.spatial_language import validate_instruction_relations, placement_references, preservation_spans, strip_preservation, resolve_relative_pronouns
 from backend.app.planning.goal_language import holding_conditions, relative_conditions, unsupported_group_request
@@ -91,9 +92,17 @@ def compact_scene(state: dict) -> dict:
     def r3(values):
         return [round(float(v), 3) for v in (values or [])]
 
+    def _size_mm(obj):
+        bounds = obj.get('bounds')
+        if bounds is not None and len(bounds) == 2:
+            return [round(abs(float(bounds[1][i]) - float(bounds[0][i])) * 1000) for i in range(3)]
+        return None
+
     objects = [{k: value for k, value in {
         'id': obj.get('id'), 'type': obj.get('type'), 'color': obj.get('color'),
-        'position': r3(obj.get('position')), 'graspable': obj.get('graspable', True),
+        'position': r3(obj.get('position')), 'size_mm': _size_mm(obj),
+        'opening_mm': 38 if (obj.get('id') == 'wine_glass' or obj.get('type') == 'glass') else None,
+        'graspable': obj.get('graspable', True),
         'held_by': obj.get('held_by') or [], 'admitted_grasp_arm': obj.get('admitted_grasp_arm'),
     }.items() if value is not None} for obj in (state.get('objects') or [])]
     robot = state.get('robot') or {}
@@ -233,9 +242,11 @@ class AgentPlanner:
             f"Use only objects in world_state: {objects}. "
             f"Destinations {zones}, left_side, right_side, center, wine_glass for pour. "
             "For a placement relative to another object, target is that object's ID and relation is one of "
-            "on, left_of, right_of, front_of, behind, near (stacking relation=on requires flat cubes; horizontal relations "
-            "work next to any object including wine_glass or wine_bottle). 'On', 'on top', 'stack', '上に乗せる', "
-            "'重ねる' mean place with relation=on. A support/reference noun is NEVER another pick command. "
+            "on, in, left_of, right_of, front_of, behind, near (works with any observed object including cubes, "
+            "wine_glass, or wine_bottle; use relation=in to put an object inside a container/vessel if it physically fits, "
+            "and check size_mm vs opening_mm). 'On', 'on top', 'stack', '上に乗せる', "
+            "'重ねる' mean place with relation=on. 'In', 'into', 'inside', '中に入れる', '入れて' for a solid object into "
+            "a container mean place with relation=in. A support/reference noun is NEVER another pick command. "
             "For 'blue on red', object=blue_cube,target=red_cube,relation=on. "
             "In '左側の赤いキューブの上', left describes red's location; the destination is ON red, not left_side. "
             "World +Y is left, -Y is right, +X is forward. Spatial relations use observed object positions. "
@@ -290,7 +301,9 @@ class AgentPlanner:
                 'Return interpretation final_state if the user describes how objects should end up, '
                 'an arrangement, ownership, or asks to exchange what the hands contain without prescribing steps. '
                 'For final_state, express only desired predicates: holding(object,arm), placement(object,target), '
-                'relative_placement(object,target,relation,distance_cm optional). Relations on,left_of,right_of,front_of,behind,near. '
+                'relative_placement(object,target,relation,distance_cm optional). Relations on,in,left_of,right_of,front_of,behind,near. '
+                'Any graspable object may be placed on, in, or beside any other observed object. '
+                'When the user refers to a generic category (e.g. キューブ / a cube) without specifying color, pick one matching observed object and record your choice in assumptions. '
                 'On another cube ALWAYS means type relative_placement, target that cube ID and relation on, never placement in a coloured zone. '
                 'required_relative_conditions gives literal object/reference bindings: preserve them; a support is not another goal subject. '
                 'A request to exchange held cubes means each ends in the opposite hand. Read actual hand_occupancy. '
@@ -800,8 +813,9 @@ class AgentPlanner:
                         represented = {g.object for g in program.goals} | {g.target for g in program.goals}
                         if mentioned - represented - set(program.keep_in_place):
                             raise GroundingError('Final goals omit explicitly mentioned objects: ' + str(sorted(mentioned-represented-set(program.keep_in_place))))
-                        if mentioned:
-                            extras = {g.object for g in program.goals} - mentioned
+                        allowed_for_goals = mentioned | allowed_category_objects(instruction, state)
+                        if allowed_for_goals:
+                            extras = {g.object for g in program.goals} - allowed_for_goals
                             if extras:
                                 raise GroundingError('Do not invent tasks for unrequested objects: '+str(sorted(extras)))
                         conditions = holding_conditions(instruction, state)
@@ -912,7 +926,11 @@ class AgentPlanner:
                     raw = response["raw"]
                     break
                 except (ValueError, KeyError) as exc:
-                    self._repair_feedback = str(exc)[:3000]
+                    msg = str(exc)
+                    if "PHYSICAL_FIT_ERROR:" in msg:
+                        clean_msg = msg.split("PHYSICAL_FIT_ERROR:", 1)[1].strip()
+                        raise PlannerProviderError("UNSUPPORTED_TASK", clean_msg) from exc
+                    self._repair_feedback = msg[:3000]
                     if fallback:
                         self._repair_feedback += "\nThe complete explicit instruction grounds to: " + json.dumps(fallback.program, ensure_ascii=False)
                     provider_error = "PROVIDER_INVALID_PROGRAM"

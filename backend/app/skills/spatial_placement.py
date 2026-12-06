@@ -9,6 +9,8 @@ def relative_destination(env, obj, target, relation, arm, distance_cm=None):
     bottom_offset = position[2] - bounds[0, 2]
     if relation == "on":
         desired[2] = support[1, 2] + bottom_offset + .003
+    elif relation == "in":
+        desired[2] = support[1, 2] + bottom_offset + .012
     else:
         directions = {"left_of": [0., 1.], "right_of": [0., -1.], "front_of": [1., 0.],
                       "behind": [-1., 0.], "near": [0., 1. if arm == "left" else -1.]}
@@ -37,6 +39,13 @@ def verify_relative_goal(env, obj, target, relation, arm="left", distance_cm=Non
     stable = (env.object_linear_speed(obj) < .02 and env.object_linear_speed(target) < .02
               and np.linalg.norm(position - before) < .002)
     released = not env.object_contacts(obj)
+    if relation == "in":
+        horizontal = float(np.linalg.norm(position[:2] - target_position[:2]))
+        inside_vertical = bool(bounds[0, 2] < support[1, 2] - .005 and bounds[0, 2] >= support[0, 2] - .005)
+        success = bool(stable and released and horizontal <= .020 and inside_vertical)
+        return {"success": success, "horizontal_position_error": horizontal, "inside_vertical": inside_vertical,
+                "stable": bool(stable), "released": bool(released),
+                "position": position.tolist(), "support_position": target_position.tolist()}
     if relation == "on":
         horizontal = float(np.linalg.norm(position[:2] - target_position[:2]))
         vertical = float(bounds[0, 2] - support[1, 2])

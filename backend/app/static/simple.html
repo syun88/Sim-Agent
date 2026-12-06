@@ -83,7 +83,7 @@ fetch('/api/catalog').then(r=>r.json()).then(c=>{
   for(const e of c.zones||[]) if(e.label&&e.label.ja){target[e.id]=e.label.ja;}
 }).catch(()=>{});
 const op={pick:'掴んで持つ',handover:'渡す',place:'置く',approach:'近づく',move:'動かす',open:'開く',close:'閉じる',home:'ホームに戻す',throw:'上に投げる',pour:'注ぐ',joint:'関節を動かす'};
-const relation={on:'上に重ねる',left_of:'左隣に置く',right_of:'右隣に置く',front_of:'手前に置く',behind:'奥に置く',near:'そばに置く'};
+const relation={on:'上に重ねる',in:'中に入れる',left_of:'左隣に置く',right_of:'右隣に置く',front_of:'手前に置く',behind:'奥に置く',near:'そばに置く'};
 function volume(value){if(!Number.isFinite(value))return '不明';if(value===0)return '0';if(value>0&&value<0.0001)return '0.0001未満';return String(Number(value.toFixed(4)));}
 function status(text,tone=''){$('status').className=`status ${tone}`;$('status').textContent=text;}
 function busy(value){isBusy=value;for(const id of ['execute','reset','randomize','sceneSelect','robotSelect','switchRobot','urdfFolder','importRobot','jointSelect','jointAngle','moveJoint','randomSeed','shuffleSides']){const el=$(id);if(el)el.disabled=value;}$('replayRandom').disabled=value||!lastRandomization;$('moveJoint').disabled=value||$('robotSelect').value!==activeRobot||!$('jointSelect').options.length;$('stop').disabled=!value||!currentTaskId;}

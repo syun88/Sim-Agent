@@ -13,7 +13,7 @@ import math
 from backend.app.models.schemas import AgentPlan, PlanStep
 from backend.app.planning.task_program import (
     GroundingError, TABLE_TARGETS, TaskAction, TaskGoal, TaskProgram,
-    compile_program, observed_holds,
+    check_container_fit, compile_program, observed_holds,
 )
 
 
@@ -37,8 +37,8 @@ def _relative_position(obj, reference, relation, distance_cm=None, arm='left'):
         return None
     position = list(reference['position'])
     bottom = obj['position'][2] - a[0][2]
-    if relation == 'on':
-        position[2] = b[1][2] + bottom
+    if relation in {'on', 'in'}:
+        position[2] = b[1][2] + bottom + (.012 if relation == 'in' else 0.)
     else:
         directions = {'left_of': (0, 1), 'right_of': (0, -1), 'front_of': (1, 0),
                       'behind': (-1, 0), 'near': (0, 1 if arm == 'left' else -1)}
@@ -71,6 +71,12 @@ def goal_holds(goal: TaskGoal, state: dict) -> bool:
     reference = objects[goal.target]
     if goal.target in observed_holds(state).values() or reference.get('linear_speed_m_s', 0.) >= .02:
         return False
+    if goal.relation == 'in':
+        a, b = obj.get('bounds'), reference.get('bounds')
+        if a is None or b is None:
+            return False
+        return (math.dist(obj['position'][:2], reference['position'][:2]) <= .020
+                and a[0][2] < b[1][2] - .005 and a[0][2] >= b[0][2] - .005)
     if goal.relation == 'on':
         a, b = obj.get('bounds'), reference.get('bounds')
         if a is None or b is None or goal.target not in obj.get('touching', []):
@@ -97,8 +103,8 @@ class GoalDomain:
         self.index = {name: i for i, name in enumerate(self.names)}
         self.goals = {}
         for goal in program.goals:
-            if goal.object not in self.objects or not goal.object.endswith('_cube'):
-                raise GroundingError('Goal search currently requires known rigid cubes')
+            if goal.object not in self.objects or not self.objects[goal.object].get('graspable', True):
+                raise GroundingError(f'Goal search requires a graspable observed object (got {goal.object})')
             if goal.object in self.goals and goal != self.goals[goal.object]:
                 raise GroundingError(f'Conflicting final goals for {goal.object}')
             self.goals[goal.object] = goal
@@ -111,10 +117,24 @@ class GoalDomain:
         for goal in self.goals.values():
             if goal.type == 'holding' and goal.arm not in self.arms:
                 raise GroundingError(f'ROBOT_CAPABILITY: no detected gripper for {goal.arm}')
-            if goal.type == 'placement' and goal.target not in self.targets:
-                raise GroundingError(f'Unknown placement target: {goal.target}')
-            if goal.type == 'relative_placement' and (goal.target not in self.objects or not goal.target.endswith('_cube') or goal.target == goal.object):
-                raise GroundingError('Relative goal needs a different known reference cube')
+            if goal.type == 'placement':
+                if goal.target in self.objects and self.objects[goal.target].get('type') in {'glass', 'cup'}:
+                    if goal.object == 'wine_bottle':
+                        raise GroundingError('Use pour to put wine into the glass, not place the bottle inside the glass')
+                    fits, fit_err = check_container_fit(self.objects[goal.object], self.objects[goal.target])
+                    if not fits:
+                        raise GroundingError(fit_err)
+                elif goal.target not in self.targets:
+                    raise GroundingError(f'Unknown placement target: {goal.target}')
+            if goal.type == 'relative_placement':
+                if goal.target not in self.objects or goal.target == goal.object:
+                    raise GroundingError('Relative goal needs a different known reference object')
+                if goal.relation == 'in':
+                    if goal.object == 'wine_bottle':
+                        raise GroundingError('Use pour to put wine into the glass, not place the bottle inside the glass')
+                    fits, fit_err = check_container_fit(self.objects[goal.object], self.objects[goal.target])
+                    if not fits:
+                        raise GroundingError(fit_err)
         requested = [g.arm for g in self.goals.values() if g.type == 'holding']
         if len(requested) != len(set(requested)):
             raise GroundingError('Two final objects cannot occupy one hand')
@@ -231,7 +251,7 @@ class GoalDomain:
                         yield TaskAction(op='pick', object=name, arm=arm), changed(name, ('held', arm), touched=[arm]), cost
                 continue
             arm = loc[1]
-            if self.enabled('handover_object'):
+            if self.enabled('handover_object') and name != 'wine_bottle':
                 for receiver in self.arms:
                     if receiver != arm and receiver not in occupied and receiver in ready:
                         yield TaskAction(op='handover', object=name, arm=arm, receiver=receiver), changed(name, ('held', receiver), touched=[arm, receiver]), 2.5

@@ -25,7 +25,7 @@ class PlanStep(BaseModel):
     arm: ArmName = "left"
     object: str | None = None
     target: str | None = None
-    relation: Literal["on", "left_of", "right_of", "front_of", "behind", "near"] | None = None
+    relation: Literal["on", "in", "left_of", "right_of", "front_of", "behind", "near"] | None = None
     fault_offset: float | None = None
     direction: MoveDirection | None = None
     distance_cm: float | None = Field(default=None, gt=0, le=30)
