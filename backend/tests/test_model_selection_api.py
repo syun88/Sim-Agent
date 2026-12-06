@@ -3,7 +3,9 @@ from fastapi.testclient import TestClient
 from backend.app.main import app
 
 
-def test_model_selection_api():
+def test_model_selection_api(monkeypatch):
+    monkeypatch.delenv('OPENARM_OLLAMA_MODEL', raising=False)
+    app.state.selected_ollama_model = None
     client = TestClient(app)
     # 1. Get models list
     res = client.get('/api/config/models')
@@ -12,10 +14,12 @@ def test_model_selection_api():
     assert 'current' in data
     assert 'available' in data
     assert isinstance(data['available'], list)
+    assert 'qwen3.5:4b' in data['available']
+    assert 'qwen3.5:9b' in data['available']
     
     # 2. Switch model
     old_model = data['current']
-    target_model = 'lfm2.5:latest'
+    target_model = 'qwen3.5:9b'
     res = client.post('/api/config/model', json={'model': target_model})
     assert res.status_code == 200
     assert res.json()['selected_model'] == target_model
@@ -27,3 +31,4 @@ def test_model_selection_api():
     
     # 4. Restore original model
     client.post('/api/config/model', json={'model': old_model})
+    app.state.selected_ollama_model = None

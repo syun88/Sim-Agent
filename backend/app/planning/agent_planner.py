@@ -136,7 +136,7 @@ class AgentPlanner:
         self.api_key = _credential("AI_AND_API_KEY")
         self.base_url = _credential("AI_AND_BASE_URL")
         self.model = _credential("AI_AND_MODEL")
-        self.local_model = os.getenv("OPENARM_OLLAMA_MODEL", "qwen3-vl:4b").strip()
+        self.local_model = os.getenv("OPENARM_OLLAMA_MODEL", "qwen3.5:4b").strip()
         self.local_enabled = os.getenv("OPENARM_LOCAL_PLANNER", "").lower() in {"1", "true", "yes"} and bool(self.local_model)
         self.enabled = bool(self.api_key and self.base_url and self.model) or self.local_enabled
         self.exact_grammar_fast_path = os.getenv("OPENARM_FAST_LANGUAGE", "0").strip() == "1"
@@ -147,7 +147,22 @@ class AgentPlanner:
         self.shadow_mode = os.getenv("OPENARM_SHADOW_PLAN", "0").strip() == "1"
         self._repair_feedback: str | None = None
         self._ollama_raw_chatml: bool | None = None
+        self._ollama_supports_thinking: bool | None = None
         self._interpret_meaning = False
+
+    def set_local_model(self, model_name: str, *, enable: bool = True) -> None:
+        cleaned = (model_name or "").strip()
+        if not cleaned:
+            return
+        if cleaned != self.local_model:
+            self.local_model = cleaned
+            self._ollama_raw_chatml = None
+            self._ollama_supports_thinking = None
+        if enable:
+            self.local_enabled = True
+            self.enabled = True
+            if os.getenv("OPENARM_CAPABILITY_MODE", "").strip() != "0":
+                self.capability_mode = True
 
     @property
     def configured_provider(self) -> str:
@@ -383,7 +398,7 @@ class AgentPlanner:
             # Ollama's native schema decoder constrains the entire program, rather than just
             # asking a small local model to produce something JSON-shaped.
             import httpx
-            if self._ollama_raw_chatml is None:
+            if self._ollama_raw_chatml is None or self._ollama_supports_thinking is None:
                 info = httpx.post("http://127.0.0.1:11434/api/show", json={"model": self.local_model}, timeout=5).json()
                 # Imported Qwen GGUFs can have '{{ .Prompt }}' as their Ollama template.
                 # /api/chat then omits the role delimiters and ignores think=false;
@@ -391,6 +406,14 @@ class AgentPlanner:
                 # Qwen's role format only for this positively identified template defect.
                 self._ollama_raw_chatml = (info.get("model_info", {}).get("general.architecture") == "qwen3vl"
                                            and info.get("template", "").strip() == "{{ .Prompt }}")
+                capabilities = info.get("capabilities")
+                if isinstance(capabilities, list):
+                    self._ollama_supports_thinking = "thinking" in capabilities
+                else:
+                    lowered = self.local_model.lower()
+                    self._ollama_supports_thinking = any(
+                        token in lowered for token in ("qwen3", "deepseek-r1", "gemma4", "lfm3")
+                    )
             request = {"model": self.local_model, "stream": False,
                        "format": schema,
                        "options": {"temperature": 0, "num_predict": max_tokens, "num_ctx": 8192,
@@ -401,9 +424,15 @@ class AgentPlanner:
                 ) + "<|im_start|>assistant\n<think>\n\n</think>\n")
                 endpoint = "generate"
             else:
-                request.update(messages=messages, think=False)
+                request["messages"] = messages
+                if self._ollama_supports_thinking:
+                    request["think"] = False
                 endpoint = "chat"
             response = httpx.post(f"http://127.0.0.1:11434/api/{endpoint}", timeout=timeout, json=request)
+            if response.status_code == 400 and "think" in request and "thinking" in response.text.lower():
+                self._ollama_supports_thinking = False
+                request.pop("think", None)
+                response = httpx.post(f"http://127.0.0.1:11434/api/{endpoint}", timeout=timeout, json=request)
             response.raise_for_status()
             content = response.json()["response"] if self._ollama_raw_chatml else response.json()["message"]["content"]
         else:

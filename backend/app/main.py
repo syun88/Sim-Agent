@@ -276,6 +276,12 @@ def reset_scene(randomize: bool = False,seed:int|None=Query(default=None,ge=0,le
 async def create_task(request: TaskRequest):
     body=request.model_dump()
     if request.randomize:body['seed']=resolve_seed(request.seed)
+    viewer = getattr(app.state, 'viewer', None)
+    selected_model = getattr(app.state, 'selected_ollama_model', None) or (
+        viewer.get('model') if isinstance(viewer, dict) else None
+    )
+    if selected_model:
+        body['ollama_model'] = selected_model
     record = _enqueue({'action': 'task', **body})
     return TaskResponse(task_id=record['task_id'], status='PLANNING', message='Task queued for Genesis viewer')
 
@@ -457,22 +463,38 @@ def physics_evaluate(request: dict):
         raise HTTPException(status_code=400, detail=str(error)) from None
 
 
+PREFERRED_OLLAMA_MODELS = ('qwen3.5:4b', 'qwen3.5:9b')
+
+
 @app.get('/api/config/models')
 def list_models():
     """List available local models from Ollama and the currently active model."""
     import urllib.request, json
-    current = os.getenv('OPENARM_OLLAMA_MODEL', 'qwen2.5:3b').strip()
-    available = []
+    viewer = getattr(app.state, 'viewer', None)
+    viewer_model = getattr(app.state, 'selected_ollama_model', None) or (
+        viewer.get('model') if isinstance(viewer, dict) else None
+    )
+    current = (viewer_model or os.getenv('OPENARM_OLLAMA_MODEL') or PREFERRED_OLLAMA_MODELS[0]).strip()
+    installed = []
+    ollama_online = False
     try:
         req = urllib.request.Request('http://127.0.0.1:11434/api/tags')
         with urllib.request.urlopen(req, timeout=2) as res:
             data = json.load(res)
-            available = [m['name'] for m in data.get('models', [])]
+            installed = [m['name'] for m in data.get('models', []) if m.get('name')]
+            ollama_online = True
     except Exception:
-        available = [current]
-    if current not in available:
-        available.insert(0, current)
-    return {'current': current, 'available': available}
+        installed = []
+    available: list[str] = []
+    for name in (*PREFERRED_OLLAMA_MODELS, current, *installed):
+        if name and name not in available:
+            available.append(name)
+    return {
+        'current': current,
+        'available': available,
+        'installed': installed,
+        'ollama_online': ollama_online,
+    }
 
 
 @app.post('/api/config/model')
@@ -481,6 +503,7 @@ def set_model(request: dict):
     if not model_name:
         raise HTTPException(status_code=400, detail='Model name is required')
     os.environ['OPENARM_OLLAMA_MODEL'] = model_name
+    app.state.selected_ollama_model = model_name
     if hasattr(app.state, 'viewer') and isinstance(app.state.viewer, dict):
         app.state.viewer['model'] = model_name
     return {'status': 'ok', 'selected_model': model_name}

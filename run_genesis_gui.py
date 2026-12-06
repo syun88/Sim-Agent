@@ -450,6 +450,8 @@ def main() -> None:
                         executor.reset_context()
                         scene_has_tasks = False
                         env.step(200)
+                    if command.get('ollama_model'):
+                        planner.set_local_model(command['ollama_model'])
                     publish('planning', force=True, status='PLANNING')
                     agent = TaskAgent(executor,planner,
                         plan_call=lambda *a: language_call(planner.plan,*a),
