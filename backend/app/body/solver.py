@@ -288,6 +288,169 @@ def _object_bounds_map(env, exclude: set[str] | None = None) -> dict[str, tuple[
     return bounds
 
 
+@dataclass(frozen=True)
+class HeldObjectSpec:
+    """Rigid swept-volume model of a held object attached in the grasping arm's EE frame."""
+
+    name: str
+    local_pos: np.ndarray
+    local_rot: np.ndarray
+    local_min: np.ndarray
+    local_max: np.ndarray
+    sample_points: np.ndarray
+    sample_radii: np.ndarray
+
+    @classmethod
+    def from_env(cls, env, arm: str, obj: str) -> "HeldObjectSpec":
+        ee_p, ee_r = env.ee_pose(arm)
+        ee_p = np.asarray(ee_p, float)
+        ee_r = np.asarray(ee_r, float)
+        obj_p, obj_r = env.object_pose(obj)
+        obj_p = np.asarray(obj_p, float)
+        obj_r = np.asarray(obj_r, float)
+        local_pos = ee_r.T @ (obj_p - ee_p)
+        local_rot = ee_r.T @ obj_r
+
+        try:
+            b = np.asarray(env.object_bounds(obj), float)
+            bmin, bmax = b[0], b[1]
+            center_off = 0.5 * (bmin + bmax) - obj_p
+            half_w = np.maximum(0.5 * (bmax - bmin), 0.005)
+            local_center = obj_r.T @ center_off
+            if np.all(np.max(np.abs(obj_r), axis=0) > 0.96):
+                local_half = np.abs(obj_r).T @ half_w
+            else:
+                # Tight conservative bound when grasped at a tilt so we don't over-inflate by sqrt(2)
+                local_half = np.minimum(np.abs(obj_r).T @ half_w, float(np.max(half_w)))
+            lmin = local_center - local_half
+            lmax = local_center + local_half
+        except Exception:
+            lmin = np.array([-0.022, -0.022, -0.022], dtype=float)
+            lmax = np.array([0.022, 0.022, 0.022], dtype=float)
+
+        pts, rads = cls._build_sphere_cover(lmin, lmax)
+        return cls(
+            name=obj,
+            local_pos=local_pos,
+            local_rot=local_rot,
+            local_min=lmin,
+            local_max=lmax,
+            sample_points=pts,
+            sample_radii=rads,
+        )
+
+    @staticmethod
+    def _build_sphere_cover(lmin: np.ndarray, lmax: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        ext = np.maximum(lmax - lmin, 0.006)
+        r_min = 0.5 * float(np.min(ext))
+        r_max = 0.5 * float(np.max(ext))
+        pts: list[np.ndarray] = []
+        rads: list[float] = []
+        if r_max > 1.5 * r_min:
+            # Elongated body (e.g. wine_bottle): stack spheres of radius r_min along extended axes
+            axes_vals: list[np.ndarray] = []
+            for k in range(3):
+                span = float(ext[k] - 2.0 * r_min)
+                if span <= 1e-4:
+                    axes_vals.append(np.array([0.5 * (lmin[k] + lmax[k])], dtype=float))
+                else:
+                    n = max(2, int(np.ceil(span / max(0.015, 1.15 * r_min))) + 1)
+                    axes_vals.append(np.linspace(lmin[k] + r_min, lmax[k] - r_min, n))
+            for x in axes_vals[0]:
+                for y in axes_vals[1]:
+                    for z in axes_vals[2]:
+                        pts.append(np.array([x, y, z], dtype=float))
+                        rads.append(r_min)
+        else:
+            # Compact box (e.g. cube): inscribed center sphere + 8 corner spheres touching all 6 faces
+            pts.append(0.5 * (lmin + lmax))
+            rads.append(r_min)
+            r_c = max(0.004, 0.35 * r_min)
+            lo = lmin + r_c
+            hi = lmax - r_c
+            for ix in (lo[0], hi[0]):
+                for iy in (lo[1], hi[1]):
+                    for iz in (lo[2], hi[2]):
+                        pts.append(np.array([ix, iy, iz], dtype=float))
+                        rads.append(r_c)
+        return np.asarray(pts, dtype=float), np.asarray(rads, dtype=float)
+
+    def world_spheres(self, obj_pos: np.ndarray, obj_rot: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        return np.asarray(obj_pos, float) + self.sample_points @ np.asarray(obj_rot, float).T, self.sample_radii
+
+    def world_spheres_from_ee(self, ee_pos: np.ndarray, ee_rot: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        obj_pos = np.asarray(ee_pos, float) + np.asarray(ee_rot, float) @ self.local_pos
+        obj_rot = np.asarray(ee_rot, float) @ self.local_rot
+        return self.world_spheres(obj_pos, obj_rot)
+
+    def min_clearance_to_bounds(
+        self,
+        obj_pos: np.ndarray,
+        obj_rot: np.ndarray,
+        obstacle_bounds: dict[str, tuple[np.ndarray, np.ndarray]],
+    ) -> tuple[float, str | None]:
+        if not obstacle_bounds:
+            return float("inf"), None
+        pts_w, rads = self.world_spheres(obj_pos, obj_rot)
+        best_gap = float("inf")
+        worst_name: str | None = None
+        for name, (bmin, bmax) in obstacle_bounds.items():
+            clamped = np.clip(pts_w, bmin, bmax)
+            d = float(np.min(np.linalg.norm(pts_w - clamped, axis=1) - rads))
+            if d < best_gap:
+                best_gap = d
+                worst_name = name
+        return best_gap, worst_name
+
+    def table_clearance(self, obj_pos: np.ndarray, obj_rot: np.ndarray, table_z: float) -> float:
+        pts_w, rads = self.world_spheres(obj_pos, obj_rot)
+        return float(np.min(pts_w[:, 2] - rads) - float(table_z))
+
+    @property
+    def max_extent_radius(self) -> float:
+        return float(np.max(np.linalg.norm(self.sample_points, axis=1) + self.sample_radii))
+
+
+def _other_arm_spheres(env, arm: str) -> tuple[np.ndarray, np.ndarray] | None:
+    """Return current collision link centers & radii of the opposite arm (if present)."""
+    other = "right" if arm == "left" else "left"
+    try:
+        kin = env.arm_kinematics(other)
+        q_other = np.asarray(env.arm_qpos(other), float)
+    except Exception:
+        return None
+    mj = getattr(kin, "_mj", None)
+    mj_model = getattr(kin, "_model", None)
+    mj_data = getattr(kin, "_data", None)
+    positions = getattr(kin, "_positions", None)
+    dofs = getattr(kin, "_dofs", None)
+    if mj is None or mj_model is None or mj_data is None or positions is None or dofs is None:
+        return None
+    try:
+        from backend.app.simulation.openarm_v2.kinematics import _arm_clearance_info, _model_static_info
+
+        static = _model_static_info(mj, mj_model)
+        body_names = static["body_names"]
+        root = int(mj_model.jnt_bodyid[mj_model.dof_jntid[dofs[0]]])
+        _, moving_geoms = _arm_clearance_info(mj, mj_model, root)
+        col_geoms = np.array([g for g in moving_geoms if mj_model.geom_contype[g] != 0], dtype=int)
+        if not len(col_geoms):
+            return None
+        is_finger = np.array(["finger" in body_names[int(g)] for g in col_geoms], dtype=bool)
+        rbound = mj_model.geom_rbound[col_geoms]
+        eff_rad = np.where(is_finger, np.minimum(rbound, 0.018), np.minimum(rbound, 0.042))
+        saved = mj_data.qpos.copy()
+        try:
+            mj_data.qpos[positions] = q_other
+            mj.mj_kinematics(mj_model, mj_data)
+            gpos = mj_data.geom_xpos[col_geoms].copy()
+        finally:
+            mj_data.qpos[:] = saved
+        return gpos, eff_rad
+    except Exception:
+        return None
+
+
 def _point_to_aabb_distance(point: np.ndarray, bmin: np.ndarray, bmax: np.ndarray) -> float:
     clamped = np.clip(point, bmin, bmax)
     return float(np.linalg.norm(point - clamped))
@@ -303,6 +466,8 @@ def path_is_clear_generic(
     min_clearance_m: float = 0.020,
     target_clearance_m: float = 0.003,
     allow_clearance_exit: bool = False,
+    held_object: HeldObjectSpec | None = None,
+    check_table_for_held: bool = True,
 ) -> tuple[bool, float]:
     """Check path clearance using MuJoCo geom distances AND generic object AABB bounds.
 
@@ -463,6 +628,89 @@ def path_is_clear_generic(
                                 return False, float(d)
             mj_gap = min(mj_gap, min_ext_gap)
 
+    # 3) Swept-volume collision check for the held object itself (against ALL non-held objects,
+    #    the table surface, and the opposite robot arm).
+    if held_object is not None and kin is not None:
+        alphas = np.linspace(0.0, 1.0, max(24, 10 * (len(pts) - 1)))
+        samples = [curve(a) if curve is not None else (1.0 - a) * pts[0] + a * pts[-1] for a in alphas]
+        last_idx = len(samples) - 1
+        held_obs_bounds = {
+            name: b
+            for name, b in bounds_map.items()
+            if name != held_object.name and (objects is None or name in objects)
+        }
+        table_z = float(getattr(env, "table_height", 1.0)) if check_table_for_held else None
+        other_arm_data = _other_arm_spheres(env, arm)
+        initial_held_gap: dict[str, float] = {}
+        initial_other_arm_gap: float | None = None
+        end_table_gap: float | None = None
+        start_table_gap: float | None = None
+        if table_z is not None:
+            ee_end_p, ee_end_r = _pose_of(kin, samples[-1])
+            pts_end, rads_end = held_object.world_spheres_from_ee(ee_end_p, ee_end_r)
+            end_table_gap = float(np.min(pts_end[:, 2] - rads_end) - table_z)
+            # Never allow a trajectory whose destination penetrates the table (> 3 mm)
+            if end_table_gap < -0.003:
+                return False, end_table_gap
+
+        min_held_gap = float("inf")
+        for idx, q in enumerate(samples):
+            ee_p, ee_r = _pose_of(kin, q)
+            pts_w, rads = held_object.world_spheres_from_ee(ee_p, ee_r)
+
+            # 3a) Held object vs table surface
+            if table_z is not None:
+                t_gap = float(np.min(pts_w[:, 2] - rads) - table_z)
+                if idx == 0:
+                    start_table_gap = t_gap
+                if idx == 0 or idx == last_idx:
+                    if t_gap < -0.003:
+                        return False, t_gap
+                else:
+                    # Allow smooth lift-off / set-down near table, never dipping below endpoints or table
+                    t_floor = min(0.002, max(-0.002, min(start_table_gap if start_table_gap is not None else 0.002,
+                                                         end_table_gap if end_table_gap is not None else 0.002) - 0.001))
+                    if t_gap < t_floor:
+                        return False, t_gap
+
+            # 3b) Held object vs every non-held scene obstacle (both XML cubes and external vessels)
+            for name, (bmin, bmax) in held_obs_bounds.items():
+                is_allowed = name in allowed_objects
+                clamped = np.clip(pts_w, bmin, bmax)
+                d = float(np.min(np.linalg.norm(pts_w - clamped, axis=1) - rads))
+                min_held_gap = min(min_held_gap, d)
+                if idx == 0:
+                    initial_held_gap[name] = d
+                if is_allowed:
+                    req = target_clearance_m
+                elif allow_clearance_exit and idx < last_idx:
+                    d0 = initial_held_gap.get(name, min_clearance_m)
+                    req = min_clearance_m if d0 >= min_clearance_m else max(0.0, d0 - 0.0005)
+                else:
+                    req = min_clearance_m
+                if allow_clearance_exit and idx == 0 and not is_allowed:
+                    continue
+                if d < req:
+                    return False, d
+
+            # 3c) Held object vs opposite robot arm links
+            if other_arm_data is not None:
+                other_gpos, other_rad = other_arm_data
+                diff = pts_w[:, None, :] - other_gpos[None, :, :]
+                d_arm = float(np.min(np.linalg.norm(diff, axis=2) - rads[:, None] - other_rad[None, :]))
+                min_held_gap = min(min_held_gap, d_arm)
+                if idx == 0:
+                    initial_other_arm_gap = d_arm
+                if allow_clearance_exit and idx < last_idx:
+                    d0_arm = initial_other_arm_gap if initial_other_arm_gap is not None else min_clearance_m
+                    req_arm = min_clearance_m if d0_arm >= min_clearance_m else max(0.0, d0_arm - 0.0005)
+                else:
+                    req_arm = min_clearance_m
+                if not (allow_clearance_exit and idx == 0) and d_arm < req_arm:
+                    return False, d_arm
+
+        mj_gap = min(mj_gap, min_held_gap)
+
     return True, (float(mj_gap) if np.isfinite(mj_gap) else min_clearance_m)
 
 
@@ -484,6 +732,7 @@ def plan_minimal_transit(
     allow_clearance_exit: bool = False,
     allow_two_stage: bool = True,
     fast_only: bool = False,
+    held_object: HeldObjectSpec | None = None,
 ) -> tuple[list[np.ndarray] | None, float]:
     """Plan the shortest-excursion collision-free joint route from q_start to q_goal.
 
@@ -509,6 +758,7 @@ def plan_minimal_transit(
         min_clearance_m=hard_clr,
         target_clearance_m=target_clearance_m,
         allow_clearance_exit=False,
+        held_object=held_object,
     )
     if not goal_ok:
         return None, goal_gap
@@ -522,6 +772,7 @@ def plan_minimal_transit(
         min_clearance_m=hard_clr,
         target_clearance_m=target_clearance_m,
         allow_clearance_exit=False,
+        held_object=held_object,
     )
     if not allow_clearance_exit and not start_ok:
         return None, start_gap
@@ -545,6 +796,7 @@ def plan_minimal_transit(
             min_clearance_m=hard_clr,
             target_clearance_m=target_clearance_m,
             allow_clearance_exit=allow_clearance_exit,
+            held_object=held_object,
         )
         if not ok:
             return None
@@ -583,6 +835,11 @@ def plan_minimal_transit(
         ("lift_5", np.array([mid_xy[0], mid_xy[1], max(p0[2], pg[2]) + 0.05]), r0),
         ("lift_9", np.array([mid_xy[0], mid_xy[1], max(p0[2], pg[2]) + 0.09]), r0),
         ("lift_14", np.array([mid_xy[0], mid_xy[1], max(p0[2], pg[2]) + 0.14]), r0),
+        *(
+            [("lift_held_20", np.array([mid_xy[0], mid_xy[1], max(p0[2], pg[2]) + min(0.22, held_object.max_extent_radius + 0.08)]), r0)]
+            if held_object is not None
+            else []
+        ),
         ("arc_side_7", np.array([mid_xy[0] - 0.07, mid_xy[1] + side_sign * 0.05, max(p0[2], pg[2]) + 0.07]), r0),
         ("arc_side_11", np.array([mid_xy[0] - 0.10, mid_xy[1] + side_sign * 0.07, max(p0[2], pg[2]) + 0.11]), r0),
         ("lift_goal_rot_9", np.array([mid_xy[0], mid_xy[1], max(p0[2], pg[2]) + 0.09]), rg),
@@ -656,6 +913,7 @@ def plan_minimal_transit(
                 min_clearance_m=hard_clr,
                 target_clearance_m=target_clearance_m,
                 allow_clearance_exit=False,
+                held_object=held_object,
             )
             if desc_ok:
                 above_sols.append(sa.q)

@@ -25,6 +25,7 @@ from backend.app.body.contracts import (
 )
 from backend.app.body.solver import (
     COLLISION_FREE_MARGIN_M,
+    HeldObjectSpec,
     _pose_of,
     _solve_dls_min_effort,
     effort_weights,
@@ -487,6 +488,7 @@ class BodyExecutor:
         obj_pos, obj_rot = self.env.object_pose(obj)
         ee_now, rot_now = self.env.ee_pose(arm)
         grasp_offset = rot_now.T @ (obj_pos - ee_now)
+        held_spec = HeldObjectSpec.from_env(self.env, arm, obj)
         q_now = np.asarray(self.env.arm_qpos(arm), float)
 
         ee_rot_upright, tilt_rad = _upright_ee_rotation(obj_rot, rot_now)
@@ -515,6 +517,7 @@ class BodyExecutor:
                     objects=carry_objects,
                     min_clearance_m=safety.min_obstacle_clearance_m,
                     allow_clearance_exit=True,
+                    held_object=held_spec,
                 )
                 if route_level is not None:
                     self._move_joint_route(
@@ -528,6 +531,7 @@ class BodyExecutor:
                     obj_pos, obj_rot = self.env.object_pose(obj)
                     ee_now, rot_now = self.env.ee_pose(arm)
                     grasp_offset = rot_now.T @ (obj_pos - ee_now)
+                    held_spec = HeldObjectSpec.from_env(self.env, arm, obj)
                     q_now = np.asarray(self.env.arm_qpos(arm), float)
                     ee_rot_upright, tilt_rad = _upright_ee_rotation(obj_rot, rot_now)
 
@@ -619,6 +623,7 @@ class BodyExecutor:
                     objects=carry_objects,
                     min_clearance_m=safety.min_obstacle_clearance_m,
                     allow_clearance_exit=True,
+                    held_object=held_spec,
                 )
                 if hover_route is None:
                     continue
@@ -672,7 +677,8 @@ class BodyExecutor:
                 break
 
         if not used_vertical_descent:
-            # Plan a collision-free carry route around remaining table objects (preferring comfort clearance)
+            # Plan a collision-free carry route for BOTH the arm AND the held object itself
+            carry_allowed = {target} if (is_object_target and constraint.relation in {"on", "in"}) else set()
             route, _ = plan_minimal_transit(
                 self.env,
                 self.controller,
@@ -680,8 +686,10 @@ class BodyExecutor:
                 sol_dest.q,
                 q_start=q_now,
                 objects=carry_objects,
+                allowed_objects=carry_allowed,
                 min_clearance_m=safety.min_obstacle_clearance_m,
                 allow_clearance_exit=True,
+                held_object=held_spec,
             )
             if route is None:
                 # Fallback: gentle vertical arc over midpoint when direct/standard detours couldn't clear
@@ -836,18 +844,57 @@ class BodyExecutor:
 
         qg0 = np.asarray(self.env.arm_qpos(giver), float)
         qr0 = np.asarray(self.env.arm_qpos(receiver), float)
-        parallel_ok = self._can_move_bimanual_parallel(
+        held_spec = HeldObjectSpec.from_env(self.env, giver, obj)
+        other_objs = {name: self.env.object_pose(name) for name in self._object_names() if name != obj}
+        donor_direct_clear, _ = path_is_clear_generic(
+            self.env,
+            giver,
+            [qg0, plan.donor_q],
+            objects=other_objs,
+            min_clearance_m=COLLISION_FREE_MARGIN_M,
+            allow_clearance_exit=True,
+            held_object=held_spec,
+        )
+        parallel_ok = donor_direct_clear and self._can_move_bimanual_parallel(
             giver, receiver, [qg0, plan.donor_q], [qr0, plan.receiver_q_standoff]
         )
 
         if parallel_ok:
             self._execute_bimanual_parallel(giver, receiver, plan.donor_q, plan.receiver_q_standoff, obj)
         else:
+            donor_route, _ = plan_minimal_transit(
+                self.env,
+                self.controller,
+                giver,
+                plan.donor_q,
+                q_start=qg0,
+                objects=other_objs,
+                min_clearance_m=safety.min_obstacle_clearance_m,
+                allow_clearance_exit=True,
+                held_object=held_spec,
+            )
             self._move_joint_route(
-                giver, [qg0, plan.donor_q], phase="handover_donor", on_sample=lambda: self._require_hold(giver, obj)
+                giver,
+                donor_route if donor_route is not None else [qg0, plan.donor_q],
+                phase="handover_donor",
+                on_sample=lambda: self._require_hold(giver, obj),
             )
             self.controller.wait_gripper(receiver, False, 0.35)
-            self._move_joint_route(receiver, [qr0, plan.receiver_q_standoff], phase="handover_receiver")
+            rec_route, _ = plan_minimal_transit(
+                self.env,
+                self.controller,
+                receiver,
+                plan.receiver_q_standoff,
+                q_start=qr0,
+                objects=other_objs,
+                min_clearance_m=safety.min_obstacle_clearance_m,
+                allow_clearance_exit=True,
+            )
+            self._move_joint_route(
+                receiver,
+                rec_route if rec_route is not None else [qr0, plan.receiver_q_standoff],
+                phase="handover_receiver",
+            )
 
         self.env.step(max(1, round(0.12 / self.env.timestep)))
         self._require_hold(giver, obj)
@@ -1073,12 +1120,28 @@ class BodyExecutor:
             }
         ]
 
+        held_spec_pour = HeldObjectSpec.from_env(self.env, arm, obj)
+        other_pour_bounds: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+        for other_name in self._object_names():
+            if other_name in {obj, target}:
+                continue
+            try:
+                ob = np.asarray(self.env.object_bounds(other_name), float)
+                other_pour_bounds[other_name] = (ob[0], ob[1])
+            except Exception:
+                pass
+
         def check_clearance(origin: np.ndarray, rot: np.ndarray) -> float:
             if obj == "wine_bottle" and target == "wine_glass":
-                return float(vessel_clearance(origin, rot, gp, gr))
-            gb = np.asarray(self.env.object_bounds(target), float)
-            mouth_w = origin + rot @ mouth_local
-            return float(np.linalg.norm(mouth_w - np.clip(mouth_w, gb[0], gb[1])))
+                clr_target = float(vessel_clearance(origin, rot, gp, gr))
+            else:
+                gb = np.asarray(self.env.object_bounds(target), float)
+                mouth_w = origin + rot @ mouth_local
+                clr_target = float(np.linalg.norm(mouth_w - np.clip(mouth_w, gb[0], gb[1])))
+            if not other_pour_bounds:
+                return clr_target
+            clr_others, _ = held_spec_pour.min_clearance_to_bounds(origin, rot, other_pour_bounds)
+            return min(clr_target, clr_others)
 
         def compute_pour_pose(
             angle_deg: float,
@@ -1450,9 +1513,18 @@ class BodyExecutor:
         retract_poses.append((oc_up, rc_up))
         if constraint.upright_return:
             side_clear = np.array([rim[0], ret_ref[1], max(float(oc_up[2]), float(ret_ref[2] + 0.028))], dtype=float)
+            above_ret = ret_ref + np.array([0.0, 0.0, 0.025])
+            # Lift upright return waypoints cleanly over any intermediate obstacles (e.g. cubes in mixed scene)
+            req_ret_clr = max(constraint.min_vessel_clearance_m, 0.010)
+            for wp in (side_clear, above_ret):
+                for _ in range(12):
+                    c_wp = check_clearance(wp, br0)
+                    if c_wp >= req_ret_clr:
+                        break
+                    wp[2] += max(0.002, (req_ret_clr - c_wp) * 1.1)
             retract_poses.extend([
                 (side_clear, br0),
-                (ret_ref + np.array([0.0, 0.0, 0.025]), br0),
+                (above_ret, br0),
             ])
         retract_dur = 1.25 if constraint.upright_return else 0.45
         drive_vessel_spline(
@@ -1938,6 +2010,7 @@ class BodyExecutor:
         on_sample = (lambda: self._require_hold(arm, held)) if held else None
         if held:
             carry_objects = {name: self.env.object_pose(name) for name in self._object_names() if name != held}
+            held_spec = HeldObjectSpec.from_env(self.env, arm, held)
             route, _ = plan_minimal_transit(
                 self.env,
                 self.controller,
@@ -1947,6 +2020,7 @@ class BodyExecutor:
                 objects=carry_objects,
                 min_clearance_m=goal.safety.min_obstacle_clearance_m,
                 allow_clearance_exit=True,
+                held_object=held_spec,
             )
             if route is None:
                 raise SkillError("COLLISION_PATH", f"No collision-free relative move {direction} for {arm}")

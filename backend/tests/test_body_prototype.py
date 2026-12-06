@@ -663,6 +663,70 @@ def test_generic_category_nouns_container_fit_and_non_cube_goal_domain(monkeypat
     assert any(s.skill == "move_to_object" and s.target == "wine_glass" and s.relation == "in" for s in plan_small_in.steps)
 
 
+def test_held_object_swept_collision_detects_obstacles_table_and_plans_detour():
+    from backend.app.body.solver import HeldObjectSpec
+
+    # Set up mixed scene where left arm holds tall wine_bottle (~21 cm) at y=+0.29,
+    # while red_cube sits directly along the horizontal carry path at y=+0.15.
+    env = _KinematicMockEnv(scene_profile="wine")
+    env._objects["red_cube"] = (np.array([0.44, 0.15, 1.032]), np.eye(3))
+    ctrl = _StubController(env)
+
+    # Pose left arm holding wine_bottle upright 3.5 cm above table (bottle bottom ~1.041, red_cube top ~1.054)
+    q_home = env.home_arm_qpos("left")
+    _, rot_h = env.ee_pose("left")
+    bottle_start = np.array([0.44, 0.28, 1.126])
+    grasp_off = np.array([-0.0066, 0.0, -0.1634])
+    sol_start = solve_minimal_ik(
+        env, ctrl, "left", bottle_start, rot_h, q_now=q_home, free_z_rot=False,
+        pos_offset_in_rot=grasp_off, obj_center=bottle_start,
+    )
+    assert sol_start is not None
+    env.set_arm("left", sol_start.q)
+    ee_s, rot_s = env.ee_pose("left")
+    env._objects["wine_bottle"] = (ee_s + rot_s @ grasp_off, np.eye(3))
+    env._held["left"] = "wine_bottle"
+
+    spec = HeldObjectSpec.from_env(env, "left", "wine_bottle")
+    # Destination on the opposite side of red_cube at the same low height:
+    # the ARM itself is high (EE z ~ 1.29), so without held_object it looks clear,
+    # but the BOTTLE BASE sweeps straight through red_cube!
+    bottle_dest = np.array([0.44, 0.04, 1.126])
+    sol_dest = solve_minimal_ik(
+        env, ctrl, "left", bottle_dest, rot_s, q_now=sol_start.q, free_z_rot=False,
+        pos_offset_in_rot=grasp_off, obj_center=bottle_dest,
+    )
+    assert sol_dest is not None
+    carry_objs = {"red_cube": env.object_pose("red_cube"), "wine_glass": env.object_pose("wine_glass")}
+
+    # Direct line WITHOUT held_object misses the bottle-base collision; WITH held_object catches it!
+    direct_with_held, gap_direct = path_is_clear_generic(
+        env, "left", [sol_start.q, sol_dest.q], objects=carry_objs, min_clearance_m=0.005, held_object=spec
+    )
+    assert direct_with_held is False and gap_direct < 0.005
+
+    # plan_minimal_transit with held_object automatically inserts a lifted detour (> 2 waypoints)
+    route, gap_route = plan_minimal_transit(
+        env, ctrl, "left", sol_dest.q, q_start=sol_start.q, objects=carry_objs,
+        min_clearance_m=0.015, allow_clearance_exit=True, held_object=spec,
+    )
+    assert route is not None
+    assert len(route) >= 3
+    assert gap_route >= 0.005
+
+    # Held-object table penetration check: lowering bottle 6 cm into the table must be rejected!
+    bottle_into_table = np.array([0.44, 0.28, 1.045])  # bottom = 1.045 - 0.085 = 0.960 < table 1.006
+    sol_table = solve_minimal_ik(
+        env, ctrl, "left", bottle_into_table, rot_s, q_now=sol_start.q, free_z_rot=False,
+        pos_offset_in_rot=grasp_off, obj_center=bottle_into_table,
+    )
+    assert sol_table is not None
+    table_ok, table_gap = path_is_clear_generic(
+        env, "left", [sol_start.q, sol_table.q], objects=carry_objs, min_clearance_m=0.005, held_object=spec
+    )
+    assert table_ok is False and table_gap < 0.0
+
+
 def test_brain_collapses_pick_handover_place_with_free_z_rot():
     state = {
         "objects": [

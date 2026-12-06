@@ -16,6 +16,7 @@ from backend.app.body.contracts import (
 from backend.app.body.fluid import FluidPourModel, FluidPourState, VesselProfile
 from backend.app.body.primitives import BodyExecutor
 from backend.app.body.solver import (
+    HeldObjectSpec,
     IKSolution,
     MinimalHandoverPlan,
     path_is_clear_generic,
@@ -37,6 +38,7 @@ __all__ = [
     "ContactMode",
     "FluidPourModel",
     "FluidPourState",
+    "HeldObjectSpec",
     "IKSolution",
     "MinimalHandoverPlan",
     "PlaceConstraint",
