@@ -327,13 +327,15 @@ class FluidPourModel:
 
 
 _SMALL_POUR_RE = re.compile(r"少し|ちょっと|少々|\ba\s+little\b|\bsplash\b|\bsip\b|\btaste\b", re.I)
+_ALL_POUR_RE = re.compile(r"全部|すべて|全て|残り全部|空になるまで|\b(?:all|everything|empty)\b", re.I)
 
 
 def recommended_pour_volume_ml(state: dict | None = None, instruction: str = "") -> tuple[float, str]:
     """Compute a spill-safe, comfortable default pour volume from glass capacity and bottle reserve.
 
     Caps at the receiving glass's comfortable drinking fill level (`glass_comfortable_ml`,
-    widest-bowl freeboard line ~73 mL) bounded by the bottle's pourable volume (`bottle_pourable_ml`).
+    widest-bowl freeboard line ~73 mL) bounded by the bottle's pourable volume (`bottle_pourable_ml`),
+    or uses nearly the full remaining bottle volume when the user explicitly asks to pour all.
     """
     from backend.app.simulation.genesis_backend.wine import (
         BOTTLE_POUR_RESERVE_ML,
@@ -346,27 +348,38 @@ def recommended_pour_volume_ml(state: dict | None = None, instruction: str = "")
     glass_comfortable = float(fluid.get("glass_comfortable_ml") or GLASS_COMFORTABLE_CAPACITY_ML)
     glass_ml = float(fluid.get("glass_ml", 0.0) or 0.0)
     glass_headroom = max(0.0, glass_comfortable - glass_ml)
+    glass_max_headroom = max(0.0, glass_rim - glass_ml - 5.0)
+    wants_all = bool(_ALL_POUR_RE.search(instruction or ""))
 
     if "bottle_pourable_ml" in fluid or "bottle_ml" in fluid:
         bottle_ml = float(fluid.get("bottle_ml", 0.0) or 0.0)
-        max_feasible = max(0.0, bottle_ml - 2.0)
-        pourable = (
-            max(0.0, float(fluid["bottle_pourable_ml"]))
-            if "bottle_pourable_ml" in fluid
-            else max(0.0, bottle_ml - BOTTLE_POUR_RESERVE_ML)
-        )
-        bottle_cap = pourable if pourable >= 5.0 else max_feasible
-        upper_ml = min(glass_headroom, bottle_cap)
+        if wants_all:
+            bottle_cap = max(0.0, bottle_ml - 0.5)
+            upper_ml = min(glass_max_headroom, bottle_cap)
+        else:
+            max_feasible = max(0.0, bottle_ml - 1.0)
+            pourable = (
+                max(0.0, float(fluid["bottle_pourable_ml"]))
+                if "bottle_pourable_ml" in fluid
+                else max(0.0, bottle_ml - BOTTLE_POUR_RESERVE_ML)
+            )
+            bottle_cap = pourable if pourable >= 2.0 else max_feasible
+            upper_ml = min(glass_headroom, bottle_cap)
     else:
-        upper_ml = glass_headroom
+        upper_ml = glass_max_headroom if wants_all else glass_headroom
 
     if _SMALL_POUR_RE.search(instruction or ""):
-        raw = min(upper_ml, max(10.0, round(0.30 * glass_comfortable, 1)))
-        vol = max(5.0, min(glass_rim, math.floor(raw * 2.0) / 2.0))
+        raw = min(upper_ml, max(5.0, round(0.30 * glass_comfortable, 1)))
+        vol = max(2.0, min(glass_rim, math.floor(raw * 2.0) / 2.0))
         return float(vol), f"少量の注水指定のため、グラス安全上限内の {vol:g} mL に設定しました。"
 
     raw = upper_ml
-    vol = max(5.0, min(glass_rim, math.floor(raw * 2.0) / 2.0))
+    vol = max(2.0, min(glass_rim, math.floor(raw * 2.0) / 2.0))
+    if wants_all:
+        return (
+            float(vol),
+            f"全量注水の指定のため、ボトル残量とグラス上限から {vol:g} mL に設定しました。",
+        )
     return (
         float(vol),
         f"注水量が未指定のため、グラスの溢れにくい適量上限（{glass_comfortable:.1f} mL・空き {glass_headroom:.1f} mL）と"

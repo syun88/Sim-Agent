@@ -666,6 +666,7 @@ class GenesisOpenArmV2Environment(SimulationBackend):
         object_positions: dict[str, np.ndarray] | None = None,
         seed: int | None = None,
         shuffle_sides: bool = True,
+        fill_ml: float | None = None,
     ) -> None:
         """Restore the initial scene.
 
@@ -715,7 +716,7 @@ class GenesisOpenArmV2Environment(SimulationBackend):
         if self._wine:
             if self._active_wine:
                 self._scene.sim._rigid_only = False
-                self._wine.reset()
+                self._wine.reset(fill_ml=fill_ml)
             else:
                 self._wine.park()
                 self._scene.sim._rigid_only = True

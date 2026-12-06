@@ -190,6 +190,8 @@ class BodyExecutor:
         obj: str,
         freedom: PoseFreedom | None = None,
         safety: SafetyConstraints | None = None,
+        *,
+        preferred_yaw_deg: float | None = None,
     ) -> dict:
         from backend.app.skills.robot_skills import SkillError
 
@@ -216,10 +218,12 @@ class BodyExecutor:
             ]
             candidate_tiers = [primary_yaws, *steep_tiers]
         else:
-            # Cylindrical / unknown object: prefer approaching from arm's side without colliding with tall features
-            side_bias = 0.0
+            # Cylindrical / unknown object: align approach yaw with task axis (e.g. pour tilt axis) when provided
+            # so subsequent wrist rotation uses natural distal pronation/supination rather than awkward shoulder twist.
+            side_bias = float(preferred_yaw_deg) if preferred_yaw_deg is not None else 0.0
+            yaw_offsets = (0.0, 12.0, -12.0, 25.0, -25.0, 40.0, -40.0, 60.0, -60.0, 90.0, -90.0)
             candidate_tiers = [
-                [(side_bias + d, t) for t in (10.0, 0.0, 20.0) for d in (0.0, 15.0, -15.0, 30.0, -30.0, 45.0, -45.0, 90.0, -90.0)]
+                [(side_bias + d, t) for t in (10.0, 0.0, 20.0) for d in yaw_offsets]
             ]
 
         objects_now = {name: self.env.object_pose(name) for name in self._object_names()}
@@ -911,8 +915,14 @@ class BodyExecutor:
         initial = self.env.fluid_state()
         if initial["spilled_ml"] > constraint.max_spill_ml:
             raise SkillError("SCENE_HAS_SPILL", "Scene already exceeds spill limit")
-        if initial["bottle_ml"] < constraint.target_volume_ml + 2.0:
-            raise SkillError("INSUFFICIENT_LIQUID", "Bottle has insufficient liquid")
+        min_reserve_ml = 0.5 if constraint.pour_all else 1.0
+        if initial["bottle_ml"] < constraint.target_volume_ml + min_reserve_ml:
+            if constraint.pour_all and initial["bottle_ml"] > 1.0:
+                effective_target_ml = max(1.0, float(initial["bottle_ml"]) - 0.5)
+            else:
+                raise SkillError("INSUFFICIENT_LIQUID", "Bottle has insufficient liquid")
+        else:
+            effective_target_ml = float(constraint.target_volume_ml)
 
         baseline_glass = float(initial["glass_ml"])
         initial_bottle = float(initial["bottle_ml"])
@@ -950,22 +960,71 @@ class BodyExecutor:
             except Exception:
                 target_inner_r = 0.018
 
+        style_scales = {
+            "slow": (0.62, 0.72),
+            "normal": (1.0, 1.0),
+            "fast": (1.35, 1.25),
+        }
+        flow_scale, rate_scale = style_scales.get(constraint.pour_style, (1.0, 1.0))
         fluid_model = FluidPourModel(vessel_profile, target_inner_radius_m=target_inner_r)
         onset0 = fluid_model.spillover_onset_angle_deg(initial_bottle)
         max_omega_deg_s, max_alpha_deg_s2 = fluid_model.slosh_angular_limits()
-        target_flow_ml_s = min(8.0, max(3.5, 0.35 * constraint.target_volume_ml))
+        target_flow_ml_s = min(9.5, max(2.8, 0.35 * effective_target_ml)) * flow_scale
 
         def _env_sim_time() -> float:
             return float(self.env.sim_time) if hasattr(self.env, "sim_time") else float(self.env.frame().sim_time)
 
-        # Pour direction in world XY: bottle tips toward the receiving glass from the holder's side
+        # Ergonomic 360-deg horizontal pour direction: prefer tipping directly along bottle -> glass,
+        # falling back smoothly to the lowest-effort, highest-joint-margin azimuth for deep tilts.
+        d_xy = rim[:2] - bp0[:2]
+        d_norm = float(np.linalg.norm(d_xy))
         side_sign = 1.0 if bp0[1] >= rim[1] else -1.0
+        pour_dir_side = np.array([0.0, -side_sign, 0.0], dtype=float)
+        pour_dir_nat = (
+            np.array([d_xy[0] / d_norm, d_xy[1] / d_norm, 0.0], dtype=float)
+            if d_norm > 0.02
+            else pour_dir_side.copy()
+        )
+        # Candidate pour directions from direct bottle->glass line to pure side pour
+        cand_dirs = [pour_dir_nat]
+        for w_blend in (0.5, 0.0):
+            v = w_blend * pour_dir_nat + (1.0 - w_blend) * pour_dir_side
+            vn = float(np.linalg.norm(v[:2]))
+            if vn > 1e-6:
+                cand_dirs.append(v / vn)
+
+        q_ref_erg = np.asarray(self.env.arm_qpos(arm), float)
+        limits_erg = np.asarray(self.env.arm_limits(arm), float)
+        w_erg = effort_weights(len(q_ref_erg))
+        test_tilt_deg = float(np.clip(max(115.0, onset0 + 22.0), 95.0, 138.0))
+        pour_dir = pour_dir_side
+        best_erg_score = float("inf")
+        for idx_c, c_dir in enumerate(cand_dirs):
+            t_ax = np.cross(np.array([0.0, 0.0, 1.0]), c_dir)
+            r_test = Rotation.from_rotvec(np.deg2rad(test_tilt_deg) * t_ax).as_matrix() @ br0
+            m_test = np.array([rim[0] - 0.010 * c_dir[0], rim[1] - 0.010 * c_dir[1], rim[2] + 0.022], dtype=float)
+            o_test = m_test - r_test @ mouth_local
+            sol_test = solve_minimal_ik(
+                self.env, self.controller, arm, o_test + r_test @ rel_pos, r_test @ rel_rot, q_now=q_ref_erg
+            )
+            if sol_test is None:
+                continue
+            margin = float(np.min(np.minimum(sol_test.q - limits_erg[:, 0], limits_erg[:, 1] - sol_test.q)))
+            # Reward natural bottle->glass alignment + generous joint margin + low shoulder/elbow effort
+            score = weighted_l1(sol_test.q, q_ref_erg, w_erg) - 2.5 * min(0.35, margin) + 0.15 * idx_c
+            if score < best_erg_score:
+                best_erg_score = score
+                pour_dir = c_dir
+        tilt_axis = np.cross(np.array([0.0, 0.0, 1.0]), pour_dir)
+
         trace = [
             {
                 "phase": "held",
                 "sim_time": _env_sim_time(),
                 "predicted_onset_deg": round(onset0, 2),
                 "slosh_max_omega_deg_s": round(max_omega_deg_s, 2),
+                "pour_dir_xy": [round(float(pour_dir[0]), 3), round(float(pour_dir[1]), 3)],
+                "pour_style": constraint.pour_style,
                 **initial,
             }
         ]
@@ -983,17 +1042,21 @@ class BodyExecutor:
             *,
             closing: bool = False,
             lateral_extra: float = 0.0,
+            flow_blend: float = 0.0,
         ) -> tuple[np.ndarray, np.ndarray, float]:
             rad = np.deg2rad(angle_deg)
-            rot = Rotation.from_rotvec(np.array([side_sign * rad, 0.0, 0.0])).as_matrix() @ br0
-            # Keep lip height continuous across pour/close (eliminates the +4 mm jump at cutoff).
-            lip_z = 0.017
+            rot = Rotation.from_rotvec(rad * tilt_axis).as_matrix() @ br0
+            # Natural dynamic pour height: low on entry/cutoff (16 mm), lifting gently to 24 mm while flowing.
+            lip_z = 0.016 + 0.008 * float(np.clip(flow_blend, 0.0, 1.0))
             catch_depth = 0.008  # target catching plane slightly below glass rim
             drop_h = lip_z + catch_depth
             lat = fluid_model.recommended_mouth_offset_xy(
                 angle_deg, bottle_ml_now, drop_h, closing=closing
             ) + lateral_extra
-            mouth = np.array([rim[0], rim[1] + side_sign * lat, rim[2] + lip_z], dtype=float)
+            mouth = np.array(
+                [rim[0] - lat * pour_dir[0], rim[1] - lat * pour_dir[1], rim[2] + lip_z],
+                dtype=float,
+            )
             origin = mouth - rot @ mouth_local
             cos_t = abs(float(rot[2, 2]))
             sin_t = float(np.sqrt(max(0.0, 1.0 - cos_t * cos_t)))
@@ -1118,21 +1181,22 @@ class BodyExecutor:
                 )
             return _record_fluid(phase, angle_deg, clr_m)
 
-        # 1) Direct C2-smooth 3D human-like carry + pre-tilt arc (no step jumps or pinch-breaking whips)
-        pre_onset = float(np.clip(onset0 - 2.0, 20.0, 110.0))
+        # 1) Direct C2-smooth 3D human-like carry + pre-tilt arc (fill-aware slosh guard!)
+        # Fuller bottles have shallow onset angles (e.g. ~65 deg at 85 mL), so keep a larger safety
+        # margin and delay pre-tilt until nearing the glass to prevent inertial slosh before arrival.
+        carry_margin = float(np.clip(3.0 + 0.35 * max(0.0, 88.0 - onset0), 3.0, 18.0))
+        pre_onset = float(np.clip(onset0 - carry_margin, 20.0, 110.0))
+        tilt_start_u = 0.50 if onset0 < 80.0 else 0.35
         o_upright, _, _ = compute_pour_pose(0.0, initial_bottle)
         carry_poses: list[tuple[np.ndarray, np.ndarray]] = []
         n_carry = 8
         for i in range(1, n_carry + 1):
             u = i / n_carry
-            # Smooth quintic carry progress: carry smoothly upright to glass during u=[0..0.45],
-            # then smoothly tilt into pre-pour posture during u=[0.35..1.0] without any Z step jump.
             s_carry = u * u * u * (10.0 - 15.0 * u + 6.0 * u * u)
-            tilt_u = float(np.clip((u - 0.35) / 0.65, 0.0, 1.0))
+            tilt_u = float(np.clip((u - tilt_start_u) / max(0.1, 1.0 - tilt_start_u), 0.0, 1.0))
             s_tilt = tilt_u * tilt_u * tilt_u * (10.0 - 15.0 * tilt_u + 6.0 * tilt_u * tilt_u)
             a_i = pre_onset * s_tilt
             o_tilt, r_i, _ = compute_pour_pose(a_i, initial_bottle)
-            # Smoothly interpolate from bp0 -> o_upright -> o_tilt with a gentle lift arch (C2 continuous!)
             o_base = (1.0 - s_carry) * bp0 + s_carry * o_upright
             blend_o = (1.0 - s_tilt) * o_base + s_tilt * o_tilt
             blend_o[2] += 0.018 * float(np.sin(np.pi * u)) * (1.0 - s_tilt)
@@ -1149,19 +1213,19 @@ class BodyExecutor:
                 blend_o[2] += max(0.0002, (req_clr - clr_i) * 1.08)
                 clr_i = check_clearance(blend_o, r_i)
             carry_poses.append((blend_o, r_i))
-        carry_dur = max(2.1, 0.90 + pre_onset / max(max_omega_deg_s * 1.6, 34.0))
+        mass_factor = 1.15 if initial_bottle > 65.0 else 1.0
+        carry_dur = max(2.1, (0.90 + pre_onset / max(max_omega_deg_s * 1.6, 34.0)) * mass_factor)
+        carry_speed = 0.78 if initial_bottle > 65.0 else 0.85
         fluid = drive_vessel_spline(
-            carry_poses, f"carry_and_pretilt_{pre_onset:.1f}", carry_dur, pre_onset, trajectory_speed=0.85
+            carry_poses, f"carry_and_pretilt_{pre_onset:.1f}", carry_dur, pre_onset, trajectory_speed=carry_speed
         )
         angle = pre_onset
 
         # 2) Continuous Cerebellum closed-loop fluid servo (smooth monotonic pour, zero bobbing/hunting)
-        # Uses a sliding ~0.35 s flow window to filter single-particle quantization noise and low-pass
-        # filters the mouth pose so the bottle glides steadily like a human wrist.
         flow_hist: list[tuple[float, float]] = [(_env_sim_time(), initial_bottle)]
         flow_rate = 0.0
         target_reached = False
-        deadline = time.monotonic() + max(480.0, 280.0 + 10.0 * constraint.target_volume_ml)
+        deadline = time.monotonic() + max(480.0, 280.0 + 10.0 * effective_target_ml)
 
         def check_fluid(fluid: dict, cur_angle: float) -> tuple[bool, float]:
             nonlocal flow_rate
@@ -1182,10 +1246,12 @@ class BodyExecutor:
                 fluid["bottle_ml"],
                 flow_rate,
                 fluid["in_flight_ml"],
-                constraint.target_volume_ml,
+                effective_target_ml,
                 close_rate_deg_s=max(36.0, max_omega_deg_s * 1.8),
             )
-            return arriving >= constraint.target_volume_ml - reserve, arriving
+            if constraint.pour_all and fluid["bottle_ml"] <= 0.8 and fluid["in_flight_ml"] <= 0.1:
+                return True, arriving
+            return arriving >= effective_target_ml - reserve, arriving
 
         target_reached, arriving = check_fluid(fluid, angle)
 
@@ -1221,22 +1287,24 @@ class BodyExecutor:
                 _attach_trace_and_raise(SkillError("IK_FAILURE", f"Pour servo pose unreachable at {angle:.1f} deg"))
             return sol.q
 
-        max_tilt = min(145.0, onset0 + 42.0)
+        max_tilt = min(150.0, max(136.0, onset0 + 48.0))
         # 30 ms control ticks (33 Hz) cut GPU-CPU sync stalls nearly in half while keeping smooth per-step interpolation.
         sub_steps = max(1, int(round(0.030 / self.env.timestep)))
         dt_tick = sub_steps * self.env.timestep
-        omega_approach_fast = min(15.0, max(10.0, max_omega_deg_s * 0.70))
-        omega_approach_neck = 8.5
-        omega_pour_max = 10.0
+        omega_approach_fast = min(16.0, max(10.0, max_omega_deg_s * 0.70)) * rate_scale
+        omega_approach_neck = 8.5 * rate_scale
+        omega_pour_max = 10.5 * rate_scale
         omega_close_max = max(42.0, max_omega_deg_s * 2.0)
         alpha_max = max(55.0, max_alpha_deg_s2 * 1.1)
         omega = 0.0
         closing = bool(target_reached)
         close_stop_angle = max(0.0, onset0 - 20.0)
         q_cmd = np.asarray(self.env.arm_qpos(arm), float)
-        o_smooth, _, _ = compute_pour_pose(angle, fluid["bottle_ml"], closing=closing)
+        o_smooth, _, _ = compute_pour_pose(angle, fluid["bottle_ml"], closing=closing, flow_blend=0.0)
+        flow_blend = 0.0
+        dry_ticks = 0
         last_trace_t = _env_sim_time()
-        max_servo_ticks = max(350, int(round(12.0 / dt_tick)))
+        max_servo_ticks = max(400, int(round(14.0 / dt_tick)))
 
         for _ in range(max_servo_ticks):
             if self.controller.stop_requested():
@@ -1247,7 +1315,11 @@ class BodyExecutor:
             outflow = initial_bottle - fluid["bottle_ml"]
             flowing = outflow > 0.25 or fluid["in_flight_ml"] > 0.20 or arriving > 0.25
             onset_live = fluid_model.spillover_onset_angle_deg(fluid["bottle_ml"])
-            if not closing and (target_reached or angle >= max_tilt - 0.1):
+            if not closing and angle >= max_tilt - 0.5 and flow_rate < 0.35:
+                dry_ticks += 1
+            else:
+                dry_ticks = 0
+            if not closing and (target_reached or (angle >= max_tilt - 0.2 and dry_ticks >= 12)):
                 closing = True
                 close_stop_angle = max(0.0, onset_live - 18.0)
                 _record_fluid("stop_flow", angle)
@@ -1264,7 +1336,7 @@ class BodyExecutor:
                 # Calm two-stage entry: steady past onset, then gentler while liquid fills the neck so it never surges.
                 omega_des = omega_approach_fast if angle < onset0 + 6.0 else omega_approach_neck
             else:
-                remaining_ml = max(0.0, constraint.target_volume_ml - arriving)
+                remaining_ml = max(0.0, effective_target_ml - arriving)
                 taper = min(1.0, max(0.50, remaining_ml / 4.5))
                 desired_flow = target_flow_ml_s * taper
                 # Monotonic human-like regulation: hold calmly in the sweet spot, advance gently as bottle drains,
@@ -1272,14 +1344,16 @@ class BodyExecutor:
                 if flow_rate > desired_flow * 1.55:
                     omega_des = max(-5.0, -0.6 * (flow_rate - desired_flow * 1.55))
                 elif flow_rate >= desired_flow * 0.78:
-                    omega_des = 0.8  # barely perceptible steady follow-through as level drops
+                    omega_des = 0.8 * rate_scale  # barely perceptible steady follow-through as level drops
                 else:
-                    omega_des = float(np.clip(1.6 * (desired_flow - flow_rate), 1.5, omega_pour_max))
+                    omega_des = float(np.clip(1.6 * (desired_flow - flow_rate), 1.5 * rate_scale, omega_pour_max))
 
             omega += float(np.clip(omega_des - omega, -alpha_max * dt_tick, alpha_max * dt_tick))
             angle = float(np.clip(angle + omega * dt_tick, close_stop_angle if closing else 0.0, max_tilt))
 
-            o_raw, r_t, _ = compute_pour_pose(angle, fluid["bottle_ml"], closing=closing)
+            target_fb = 1.0 if (flowing and not closing and flow_rate >= 1.5) else 0.0
+            flow_blend += 0.15 * (target_fb - flow_blend)
+            o_raw, r_t, _ = compute_pour_pose(angle, fluid["bottle_ml"], closing=closing, flow_blend=flow_blend)
             # Low-pass filter vessel origin for silk-smooth 3D motion, then strictly enforce clearance.
             o_smooth = o_smooth + 0.45 * (o_raw - o_smooth)
             req_clr = max(constraint.min_vessel_clearance_m, 0.008)
@@ -1361,32 +1435,32 @@ class BodyExecutor:
                 grasp_rel_rot=rel_rot_set,
             )
 
-        self.controller.wait_gripper(arm, False, 0.35)
-        # Minimal retreat away from bottle neck
-        q_rel = np.asarray(self.env.arm_qpos(arm), float)
-        ee_rel, rot_rel = self.env.ee_pose(arm)
-        sol_ret = solve_minimal_ik(
-            self.env, self.controller, arm, ee_rel + rot_rel[:, 2] * 0.075 + np.array([0.0, 0.0, 0.03]), rot_rel, q_now=q_rel
-        )
-        if sol_ret is not None:
-            with self._idle_fluid_guard():
-                self._move_joint_route(arm, [q_rel, sol_ret.q], duration=0.40, phase="pour_retreat")
+            self.controller.wait_gripper(arm, False, 0.35)
+            # Minimal retreat away from bottle neck
+            q_rel = np.asarray(self.env.arm_qpos(arm), float)
+            ee_rel, rot_rel = self.env.ee_pose(arm)
+            sol_ret = solve_minimal_ik(
+                self.env, self.controller, arm, ee_rel + rot_rel[:, 2] * 0.075 + np.array([0.0, 0.0, 0.03]), rot_rel, q_now=q_rel
+            )
+            if sol_ret is not None:
+                with self._idle_fluid_guard():
+                    self._move_joint_route(arm, [q_rel, sol_ret.q], duration=0.40, phase="pour_retreat")
 
         # Settle until in-flight droplets finish landing (up to 0.8s sim time)
         settle_chunk = max(1, int(round(0.08 / self.env.timestep)))
         for _ in range(10):
             self.env.step(settle_chunk)
             st = self.env.fluid_state()
-            if st["in_flight_ml"] == 0.0 and self.env.object_linear_speed(obj) < 0.015:
+            if st["in_flight_ml"] == 0.0 and (not constraint.upright_return or self.env.object_linear_speed(obj) < 0.015):
                 break
 
         final = self.env.fluid_state()
         poured = float(final["glass_ml"] - baseline_glass)
         spilled = float(final["spilled_ml"])
-        tol = max(3.0, constraint.target_volume_ml * 0.25)
+        tol = max(3.0, effective_target_ml * 0.25)
         if (
             not final["finite"]
-            or abs(poured - constraint.target_volume_ml) > tol
+            or abs(poured - effective_target_ml) > tol
             or spilled > constraint.max_spill_ml
             or final["in_flight_ml"] != 0.0
         ):
@@ -1396,8 +1470,11 @@ class BodyExecutor:
                     f"Measured {poured:.3f} mL in glass, {spilled:.3f} mL spilled, {final['in_flight_ml']:.3f} mL in flight",
                 )
             )
-        if self.env.object_contacts(obj):
-            _attach_trace_and_raise(SkillError("BOTTLE_NOT_RELEASED", f"{obj} still touches gripper after pour"))
+        if constraint.upright_return:
+            if self.env.object_contacts(obj):
+                _attach_trace_and_raise(SkillError("BOTTLE_NOT_RELEASED", f"{obj} still touches gripper after pour"))
+        else:
+            self._require_hold(arm, obj)
         _record_fluid("settled", 0.0)
         bp_fin, br_fin = self.env.object_pose(obj)
         upright_err = float(np.arccos(np.clip(br_fin[2, 2], -1.0, 1.0)))
@@ -1409,7 +1486,7 @@ class BodyExecutor:
         return {
             "object": obj,
             "target": target,
-            "requested_ml": constraint.target_volume_ml,
+            "requested_ml": effective_target_ml,
             "poured_ml": poured,
             "spilled_ml": spilled,
             "additional_spilled_ml": spilled - initial_spill,
@@ -1418,8 +1495,9 @@ class BodyExecutor:
             "final_liquid": final,
             "fluid_trace": trace,
             "minimum_vessel_clearance_mm": min_clr,
-            "bottle_released": True,
-            "bottle_returned": bool(upright_err <= 0.12 and return_err <= 0.025),
+            "bottle_released": bool(constraint.upright_return),
+            "bottle_returned": bool(constraint.upright_return and upright_err <= 0.12 and return_err <= 0.025),
+            "bottle_held": bool(not constraint.upright_return),
             "bottle_upright_error_rad": upright_err,
             "bottle_return_error_m": return_err,
         }
@@ -1722,8 +1800,30 @@ class BodyExecutor:
         arm = goal.arm or holder or self._choose_arm_for_object(obj)
         return_position = None
         if not holder:
-            return_position = tuple(float(v) for v in self.env.object_pose(obj)[0])
-            self.engage_contact(arm, obj, PoseFreedom(free_z_rot=True, symmetric_faces=0), goal.safety)
+            bp_init = np.asarray(self.env.object_pose(obj)[0], float)
+            return_position = tuple(float(v) for v in bp_init)
+            # Align initial bottle grasp yaw with the pour tilt axis so pouring uses natural wrist roll.
+            preferred_yaw = None
+            try:
+                rim_pos = np.asarray(self.env.zone_position(target), float)
+                d_xy = rim_pos[:2] - bp_init[:2]
+                if float(np.linalg.norm(d_xy)) > 0.02:
+                    p_dir = d_xy / float(np.linalg.norm(d_xy))
+                    # tilt_axis = z x pour_dir = (-p_dir[1], p_dir[0]); align forearm with tilt_axis (clamped comfortably)
+                    t_ax = np.array([-p_dir[1], p_dir[0]], dtype=float)
+                    if t_ax[0] < 0.0:
+                        t_ax = -t_ax
+                    raw_yaw = float(np.rad2deg(np.arctan2(t_ax[1], t_ax[0])))
+                    preferred_yaw = float(np.clip(raw_yaw, -35.0, 35.0))
+            except Exception:
+                preferred_yaw = None
+            self.engage_contact(
+                arm,
+                obj,
+                PoseFreedom(free_z_rot=True, symmetric_faces=0),
+                goal.safety,
+                preferred_yaw_deg=preferred_yaw,
+            )
         poured = self.transport_constrained(
             arm,
             obj,
@@ -1733,6 +1833,8 @@ class BodyExecutor:
                 max_spill_ml=goal.max_spill_ml,
                 upright_return=goal.upright_return,
                 return_position=return_position,
+                pour_style=goal.pour_style,
+                pour_all=goal.pour_all,
             ),
             goal.safety,
         )

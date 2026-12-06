@@ -418,6 +418,75 @@ def test_brain_compiles_unknown_wine_grass_instruction_and_contract():
     assert len(contract.checks()) == 1
 
 
+def test_brain_and_body_support_pour_style_keep_holding_pour_all_and_small_volume():
+    state_full = {
+        "sim_time": 0.0,
+        "objects": [
+            {"id": "wine_bottle", "type": "bottle", "position": [0.44, 0.29, 1.091]},
+            {"id": "wine_glass", "type": "glass", "position": [0.62, 0.06, 1.006]},
+        ],
+        "targets": [{"id": "wine_glass", "position": [0.62, 0.06, 1.149]}],
+        "robot": {
+            "available_arms": ["left", "right"],
+            "left_arm": {"held_object": None},
+            "right_arm": {"held_object": None},
+        },
+        "fluid": {"bottle_ml": 85.0, "glass_ml": 0.0, "glass_capacity_ml": 132.16, "glass_comfortable_ml": 73.08},
+    }
+    compiled_all = Brain.compile_instruction("ゆっくりワインを全部注いで、ボトルは持ったままにして", state_full)
+    assert compiled_all is not None
+    _, goals_all, _ = compiled_all
+    assert goals_all[0].pour_style == "slow"
+    assert goals_all[0].pour_all is True
+    assert goals_all[0].upright_return is False
+    assert goals_all[0].volume_ml >= 80.0
+
+    # Round-trip serialize/deserialize preserves pour_style and pour_all
+    rt = Brain.deserialize_goals(Brain.serialize_goals(goals_all))
+    assert rt[0].pour_style == "slow" and rt[0].pour_all is True and rt[0].upright_return is False
+
+    # Small 3 mL pour works (previously rejected below 5 mL)
+    compiled_small = Brain.compile_instruction("ワインをグラスに3ml素早く注いで", state_full)
+    assert compiled_small is not None
+    _, goals_small, _ = compiled_small
+    assert goals_small[0].volume_ml == pytest.approx(3.0)
+    assert goals_small[0].pour_style == "fast"
+    assert goals_small[0].upright_return is True
+
+    # Mock closed-loop pour with keep_holding (upright_return=False) keeps holding the bottle
+    env = _KinematicMockEnv(scene_profile="wine")
+    ctrl = _StubController(env)
+    body = BodyExecutor(env, ctrl)
+    _, rot_l = env.ee_pose("left")
+    q_grasp = solve_minimal_ik(
+        env,
+        ctrl,
+        "left",
+        BOTTLE_START + np.array([0.0, 0.0, 0.12]) - rot_l @ np.array([-0.0066, 0.0, -0.1634]),
+        np.array([[0.0, 0.0, -1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]], dtype=float),
+        q_now=env.home_arm_qpos("left"),
+        free_z_rot=True,
+    )
+    assert q_grasp is not None
+    env.set_arm("left", q_grasp.q)
+    env._held["left"] = "wine_bottle"
+    res = body.transport_constrained(
+        "left",
+        "wine_bottle",
+        PourConstraint(
+            target_vessel="wine_glass",
+            target_volume_ml=15.0,
+            max_spill_ml=0.1,
+            upright_return=False,
+            pour_style="slow",
+        ),
+    )
+    assert res["poured_ml"] == pytest.approx(15.0, abs=4.0)
+    assert res["bottle_released"] is False
+    assert res["bottle_held"] is True
+    assert env.pinch_established("wine_bottle", "left") is True
+
+
 def test_brain_collapses_pick_handover_place_with_free_z_rot():
     state = {
         "objects": [

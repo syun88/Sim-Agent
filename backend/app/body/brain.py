@@ -33,6 +33,28 @@ def _extract_volume_ml(instruction: str) -> float | None:
     return float(match.group(1)) if match else None
 
 
+def _infer_pour_style(instruction: str, explicit: str | None = None) -> str:
+    if explicit in {"slow", "normal", "fast"}:
+        return explicit
+    if re.search(r"ゆっくり|慎重|静かに|丁寧|\bslow(?:ly)?\b|\bgentl[ey]\b|\bcareful(?:ly)?\b", instruction or "", re.I):
+        return "slow"
+    if re.search(r"勢いよく|速く|早く|さっと|素早く|\bfast\b|\bquick(?:ly)?\b|\bbrisk(?:ly)?\b", instruction or "", re.I):
+        return "fast"
+    return "normal"
+
+
+def _infer_keep_holding(instruction: str, explicit: bool | None = None) -> bool:
+    if explicit is not None:
+        return bool(explicit)
+    return bool(re.search(r"持ったまま|戻さず|戻さない|置かずに|離さず|\bkeep\s+holding\b|\bdon'?t\s+(?:put|set)\s+(?:it\s+)?down\b", instruction or "", re.I))
+
+
+def _infer_pour_all(instruction: str, explicit: bool | None = None) -> bool:
+    if explicit is not None:
+        return bool(explicit)
+    return bool(re.search(r"全部|すべて|全て|残り全部|空になるまで|\b(?:all|everything|empty)\b", instruction or "", re.I))
+
+
 def _available_objects(state: dict) -> dict[str, dict]:
     return {item["id"]: item for item in (state.get("objects") or []) if "id" in item}
 
@@ -138,6 +160,9 @@ class Brain:
                 continue
 
             if act.op == "pour":
+                pour_all = _infer_pour_all(instruction, getattr(act, "pour_all", None))
+                pour_style = _infer_pour_style(instruction, getattr(act, "pour_style", None))
+                keep_holding = _infer_keep_holding(instruction, getattr(act, "keep_holding", None))
                 pour_vol = float(act.volume_ml) if act.volume_ml is not None else recommended_pour_volume_ml(state, instruction)[0]
                 goals.append(
                     BodyGoal(
@@ -147,7 +172,9 @@ class Brain:
                         arm=None if allow_auto_arms else act.arm,
                         volume_ml=pour_vol,
                         max_spill_ml=0.1,
-                        upright_return=True,
+                        upright_return=not keep_holding,
+                        pour_style=pour_style,
+                        pour_all=pour_all,
                         freedom=PoseFreedom(free_z_rot=True, symmetric_faces=0),
                         safety=SafetyConstraints(
                             min_obstacle_clearance_m=0.020,
@@ -211,6 +238,9 @@ class Brain:
                     continue
                 if i + 1 < len(actions) and actions[i + 1].object == obj and actions[i + 1].op == "pour":
                     pr = actions[i + 1]
+                    pour_all = _infer_pour_all(instruction, getattr(pr, "pour_all", None))
+                    pour_style = _infer_pour_style(instruction, getattr(pr, "pour_style", None))
+                    keep_holding = _infer_keep_holding(instruction, getattr(pr, "keep_holding", None))
                     pour_vol = float(pr.volume_ml) if pr.volume_ml is not None else recommended_pour_volume_ml(state, instruction)[0]
                     goals.append(
                         BodyGoal(
@@ -220,7 +250,9 @@ class Brain:
                             arm=arm or (None if allow_auto_arms else pr.arm),
                             volume_ml=pour_vol,
                             max_spill_ml=0.1,
-                            upright_return=True,
+                            upright_return=not keep_holding,
+                            pour_style=pour_style,
+                            pour_all=pour_all,
                             freedom=PoseFreedom(free_z_rot=True, symmetric_faces=0),
                             safety=safety,
                             action_index=i + 1,
@@ -322,6 +354,9 @@ class Brain:
             dst = "wine_glass" if "wine_glass" in objs else next((k for k in objs if "glass" in k), None)
             if src and dst:
                 vol = _extract_volume_ml(norm)
+                pour_all = _infer_pour_all(norm)
+                pour_style = _infer_pour_style(norm)
+                keep_holding = _infer_keep_holding(norm)
                 if vol is None:
                     vol, pour_reason = recommended_pour_volume_ml(state, norm)
                     assumptions.append(pour_reason)
@@ -331,16 +366,26 @@ class Brain:
                     glass_cap = float(fluid.get("glass_capacity_ml") or GLASS_RIM_CAPACITY_ML)
                     glass_ml = float(fluid.get("glass_ml", 0.0) or 0.0)
                     bottle_ml = fluid.get("bottle_ml")
-                    if vol < 5.0 or vol > 130.0 or glass_ml + vol > glass_cap:
+                    min_res = 0.5 if pour_all else 1.0
+                    if vol < 2.0 or vol > 130.0 or glass_ml + vol > glass_cap:
                         return None
-                    if bottle_ml is not None and vol + 2.0 > float(bottle_ml):
+                    if bottle_ml is not None and vol + min_res > float(bottle_ml):
                         return None
                 if _has_strict_spill_request(norm):
                     assumptions.append("Clean/no-spill phrasing enforces closed-loop max_spill <= 0.1 mL")
                 if "grass" in norm and "glass" not in norm:
                     assumptions.append("Normalized 'grass' to observed scene vessel 'wine_glass'")
                 prog = TaskProgram(
-                    actions=[TaskAction(op="pour", object=src, target=dst, arm=arm_hint, volume_ml=vol)],
+                    actions=[TaskAction(
+                        op="pour",
+                        object=src,
+                        target=dst,
+                        arm=arm_hint,
+                        volume_ml=vol,
+                        pour_style=pour_style,
+                        keep_holding=keep_holding if keep_holding else None,
+                        pour_all=pour_all if pour_all else None,
+                    )],
                     assumptions=assumptions,
                 )
                 goals = cls.goals_from_program(prog, state, instruction=instruction, explicit_arms=explicit_arms)
@@ -401,6 +446,8 @@ class Brain:
                 "max_spill_ml": g.max_spill_ml,
                 "direction": g.direction,
                 "upright_return": g.upright_return,
+                "pour_style": g.pour_style,
+                "pour_all": g.pour_all,
                 "action_index": g.action_index,
                 "freedom": {
                     "free_z_rot": g.freedom.free_z_rot,
@@ -439,6 +486,8 @@ class Brain:
                     max_spill_ml=float(s.get("max_spill_ml", 0.1)),
                     direction=s.get("direction"),
                     upright_return=bool(s.get("upright_return", True)),
+                    pour_style=s.get("pour_style") or "normal",
+                    pour_all=bool(s.get("pour_all", False)),
                     action_index=s.get("action_index"),
                     freedom=PoseFreedom(
                         free_z_rot=bool(f.get("free_z_rot", False)),

@@ -174,7 +174,8 @@ class WineWorld:
     glass_start = GLASS_START
 
     def __init__(self, scene, gs, *, fixed_bottle=False, async_surface=True,
-                 bottle_position=None, glass_position=None, sdf=None, fluid=None):
+                 bottle_position=None, glass_position=None, sdf=None, fluid=None,
+                 initial_fill_ml=None):
         # The vessel positions are the official cell's constants by default. An imported arm has its own table height
         # and its own reach, so the caller may place them: measured 2026-10-27, the official bottle sits 0.69 m from a
         # 0.3 m arm and every approach posture is rejected for want of reach, not for want of a fluid model.
@@ -218,8 +219,27 @@ class WineWorld:
                                       material=material.model_copy(update={"coup_friction": .65}),
                                       surface=gs.surfaces.Default(vis_mode="visual", roughness=.06, double_sided=False))
         use_recon_surface = os.environ.get("OPENARM_WINE_SURFACE", "particle").strip().lower() == "recon"
+        fill_env = os.environ.get("OPENARM_WINE_FILL_ML", "").strip()
+        req_fill_ml = (
+            float(initial_fill_ml)
+            if initial_fill_ml is not None
+            else (float(fill_env) if fill_env else None)
+        )
+        # Inner cylinder radius=21 mm, usable height up to 118 mm (~120 mL at 0.8x SPH rest density).
+        # Default (None) preserves the canonical 40 mm cylinder (~42.26 mL).
+        cyl_radius = 0.021
+        if req_fill_ml is not None and np.isfinite(req_fill_ml):
+            # Empirically calibrated against Genesis regular-grid SPH rest volume (40 mm -> 42.26 mL).
+            cyl_height = float(np.clip(req_fill_ml * (0.040 / 42.26), 0.015, 0.116))
+        else:
+            cyl_height = 0.040
+        self.initial_fill_height_m = cyl_height
         self.liquid = scene.add_entity(
-            gs.morphs.Cylinder(pos=tuple(self.bottle_start + [0, 0, -.085 + .012 + .020]), radius=.021, height=.040),
+            gs.morphs.Cylinder(
+                pos=tuple(self.bottle_start + [0, 0, -.085 + .012 + 0.5 * cyl_height]),
+                radius=cyl_radius,
+                height=cyl_height,
+            ),
             material=gs.materials.SPH.Liquid(rho=990., mu=self.liquid_mu, gamma=LIQUID_GAMMA,
                                               stiffness=LIQUID_STIFFNESS, sampler="regular"),
             surface=gs.surfaces.Default(
@@ -1207,7 +1227,7 @@ class WineWorld:
         self.ml_per_particle = float(self.scene.sph_solver.particle_volume) * 1e6
         self.optimize_coupling()
 
-    def reset(self, *, tilt_degrees=0., bottle_position=None):
+    def reset(self, *, tilt_degrees=0., bottle_position=None, fill_ml=None):
         self.surface_renderer.reset()
         vsh_state = getattr(self, "_vsh_state", None)
         if vsh_state is not None:
@@ -1227,9 +1247,17 @@ class WineWorld:
         self.bottle.set_pos(position.astype(np.float32), zero_velocity=True)
         self.bottle.set_quat(q[[3, 0, 1, 2]].astype(np.float32), zero_velocity=True)
         points = self.initial_particles @ rotation.as_matrix().T + position
+        active = np.ones(len(points), dtype=np.int32)
+        if fill_ml is not None and self.ml_per_particle > 0.0:
+            keep = int(np.clip(round(float(fill_ml) / self.ml_per_particle), 1, len(points)))
+            if keep < len(points):
+                order = np.argsort(self.initial_particles[:, 2])
+                inactive_idx = order[keep:]
+                active[inactive_idx] = 0
+                points[inactive_idx] = np.array([0.55, 3.0, -0.95], dtype=float)
         self.liquid.set_particles_pos(points.astype(np.float32))
         self.liquid.set_particles_vel(np.zeros_like(points, dtype=np.float32))
-        self.liquid.set_particles_active(np.ones(len(points), dtype=np.int32))
+        self.liquid.set_particles_active(active)
 
     def park(self, *, bottle_position=(0.55, 3.0, -0.915), glass_position=(0.68, 3.0, -1.000)):
         """Park vessels off-cell and deactivate SPH particles when another scene profile is active."""

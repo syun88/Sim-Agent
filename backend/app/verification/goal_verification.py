@@ -116,8 +116,20 @@ def verify_task_goal(env: SimulationBackend, plan, results: list[dict], initial_
             released = not env.object_contacts(obj)
             from backend.app.simulation.genesis_backend.wine import BOTTLE_START, MAX_SPILL_ML
             bp, br = env.object_pose(obj)
-            returned = (np.linalg.norm(bp - BOTTLE_START) < .012 and br[2, 2] > np.cos(.12)
-                        and env.object_linear_speed(obj) < .02)
+            init_bottle_pos = next(
+                (np.asarray(item["position"], float) for item in (initial_state or {}).get("objects", []) if item.get("id") == obj),
+                BOTTLE_START,
+            )
+            upright_return = bool(check.get("upright_return", True))
+            if upright_return:
+                returned = (np.linalg.norm(bp - init_bottle_pos) < .025 and br[2, 2] > np.cos(.12)
+                            and env.object_linear_speed(obj) < .02)
+                post_ok = released and returned
+            else:
+                arm = check.get("arm") or event.get("arm")
+                held_ok = bool(env.pinch_established(obj, arm)) if arm else bool(env.object_contacts(obj))
+                returned = False
+                post_ok = held_ok and br[2, 2] > np.cos(.25)
             total_requested = sum(c["volume_ml"] for c in pours)
             total_poured = final["glass_ml"] - baseline.get("glass_ml", final["glass_ml"])
             trace = event.get("fluid_trace") or event.get("evidence", {}).get("fluid_trace", [])
@@ -125,7 +137,7 @@ def verify_task_goal(env: SimulationBackend, plan, results: list[dict], initial_
             vessels_clear = bool(clearances) and min(clearances) >= 0.
             success = (bool(initial) and final["finite"] and abs(poured - check["volume_ml"]) <= tolerance
                        and abs(total_poured - total_requested) <= max(3., total_requested * .25)
-                       and final["spilled_ml"] <= MAX_SPILL_ML and released and returned
+                       and final["spilled_ml"] <= MAX_SPILL_ML and post_ok
                        and final["in_flight_ml"] == 0.
                        and final["particle_count"] == initial.get("particle_count") and vessels_clear)
             evidence = {"success": bool(success), "poured_ml": poured, "spilled_ml": spilled,

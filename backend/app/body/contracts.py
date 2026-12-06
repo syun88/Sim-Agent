@@ -68,6 +68,8 @@ class PourConstraint:
     min_vessel_clearance_m: float = 0.0025
     upright_return: bool = True
     return_position: tuple[float, float, float] | None = None
+    pour_style: Literal["slow", "normal", "fast"] = "normal"
+    pour_all: bool = False
 
 
 @dataclass(frozen=True)
@@ -88,3 +90,5 @@ class BodyGoal:
     safety: SafetyConstraints = field(default_factory=SafetyConstraints)
     action_index: int | None = None
     upright_return: bool = True
+    pour_style: Literal["slow", "normal", "fast"] = "normal"
+    pour_all: bool = False

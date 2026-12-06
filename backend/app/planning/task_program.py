@@ -34,7 +34,10 @@ class TaskAction(BaseModel):
     direction: Literal["up", "down", "left", "right", "forward", "back"] | None = None
     distance_cm: float | None = Field(default=None, ge=1, le=30)
     height_cm: float | None = Field(default=None, ge=1, le=10)
-    volume_ml: float | None = Field(default=None, ge=5, le=130)
+    volume_ml: float | None = Field(default=None, ge=2, le=130)
+    pour_style: Literal["slow", "normal", "fast"] | None = None
+    keep_holding: bool | None = None
+    pour_all: bool | None = None
     # The throw's own design, decided by the planner instead of by a constant in the skill: how far the
     # arm travels before release, and how fast the object leaves it. The engine still measures the
     # flight, so a weak design cannot be reported as a successful throw.
@@ -82,7 +85,7 @@ class TaskAction(BaseModel):
         except (TypeError, ValueError):
             return None
         low, high = {'distance_cm': (1., 30.), 'height_cm': (1., 10.), 'stroke_cm': (2., 30.),
-                     'release_speed_m_s': (.2, 3.), 'volume_ml': (5., 130.)}[info.field_name]
+                     'release_speed_m_s': (.2, 3.), 'volume_ml': (2., 130.)}[info.field_name]
         return number if low <= number <= high else None
 
 
@@ -482,6 +485,8 @@ def compile_program(
             if obj != "wine_bottle" or action.target not in {None, "wine_glass"} or "wine_glass" not in objects:
                 raise GroundingError("Pour requires the wine bottle and receiving glass")
             action.target = "wine_glass"
+            from backend.app.simulation.genesis_backend.wine import GLASS_RIM_CAPACITY_ML
+            glass_cap = float(fluid_info.get("glass_capacity_ml") or GLASS_RIM_CAPACITY_ML)
             if action.volume_ml is None:
                 from backend.app.body.fluid import recommended_pour_volume_ml
                 synth_fluid = dict(fluid_info)
@@ -489,13 +494,16 @@ def compile_program(
                     synth_fluid["bottle_ml"] = remaining_wine
                     synth_fluid.pop("bottle_pourable_ml", None)
                 synth_fluid["glass_ml"] = current_glass_ml
-                vol, reason = recommended_pour_volume_ml({"fluid": synth_fluid}, instruction_text)
+                hint_text = (instruction_text + " 全部") if action.pour_all else instruction_text
+                vol, reason = recommended_pour_volume_ml({"fluid": synth_fluid}, hint_text)
                 action.volume_ml = vol
                 assumptions.append(f"Action {index + 1}: {reason}")
-            if remaining_wine is not None and action.volume_ml + 2. > remaining_wine:
-                raise GroundingError("The requested amount exceeds the bottle's available wine")
-            from backend.app.simulation.genesis_backend.wine import GLASS_RIM_CAPACITY_ML
-            glass_cap = float(fluid_info.get("glass_capacity_ml") or GLASS_RIM_CAPACITY_ML)
+            min_reserve = 0.5 if action.pour_all else 1.0
+            if remaining_wine is not None and action.volume_ml + min_reserve > remaining_wine:
+                if action.pour_all and remaining_wine > 1.5:
+                    action.volume_ml = max(2.0, min(glass_cap - current_glass_ml, round(remaining_wine - 0.5, 1)))
+                else:
+                    raise GroundingError("The requested amount exceeds the bottle's available wine")
             if current_glass_ml + action.volume_ml > glass_cap:
                 raise GroundingError("The requested amount exceeds the glass capacity")
             if remaining_wine is not None:
@@ -503,10 +511,19 @@ def compile_program(
             current_glass_ml += action.volume_ml
             acquire(obj, arm, index)
             emit("pour_liquid", arm, index, object=obj, target="wine_glass", volume_ml=action.volume_ml)
-            held[arm] = None
+            upright_return = not bool(action.keep_holding)
+            held[arm] = obj if action.keep_holding else None
             checks.pop(obj, None)
             checks.pop("wine_glass", None)
-            checks[f"pour:{index}"] = {"type": "pour", "object": obj, "target": "wine_glass", "volume_ml": action.volume_ml, "action_index": index}
+            checks[f"pour:{index}"] = {
+                "type": "pour",
+                "object": obj,
+                "target": "wine_glass",
+                "volume_ml": action.volume_ml,
+                "action_index": index,
+                "upright_return": upright_return,
+                "arm": arm,
+            }
         elif action.op == "throw":
             if objects[obj].get("type") != "cube":
                 raise GroundingError("Only a cube can be thrown in this scene")
