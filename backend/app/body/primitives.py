@@ -24,6 +24,7 @@ from backend.app.body.contracts import (
     TransferConstraint,
 )
 from backend.app.body.solver import (
+    COLLISION_FREE_MARGIN_M,
     _pose_of,
     _solve_dls_min_effort,
     effort_weights,
@@ -35,7 +36,7 @@ from backend.app.body.solver import (
     weighted_l1,
 )
 from backend.app.control.motion import joint_spline
-from backend.app.simulation.openarm_v2.definition import FINGERTIP_MIDPOINT, RELEASE_HEIGHT
+from backend.app.simulation.openarm_v2.definition import FINGERTIP_MIDPOINT
 
 logger = logging.getLogger(__name__)
 
@@ -100,9 +101,8 @@ class BodyExecutor:
                 return
             try:
                 st = self.env.fluid_state()
-                can_skip = (
-                    st.get("in_flight_ml", 0.0) == 0.0
-                    and self.env.object_linear_speed("wine_bottle") < 0.005
+                can_skip = st.get("in_flight_ml", 0.0) == 0.0 and all(
+                    self.env.object_linear_speed(name) < 0.005 for name in self._object_names()
                 )
             except Exception:
                 can_skip = False
@@ -184,6 +184,26 @@ class BodyExecutor:
         self._move_joint_route(arm, route, phase=phase, on_sample=on_sample)
         return {"arm": arm, "waypoints": len(route), "clearance_m": gap}
 
+    def _object_horizontal_radius(self, obj: str) -> float:
+        try:
+            b = np.asarray(self.env.object_bounds(obj), float)
+            return max(0.015, 0.5 * float(max(b[1, 0] - b[0, 0], b[1, 1] - b[0, 1])))
+        except Exception:
+            return 0.025
+
+    def _table_release_z(self, obj: str, zone_pos: np.ndarray) -> float:
+        obj_pos, _ = self.env.object_pose(obj)
+        try:
+            b = np.asarray(self.env.object_bounds(obj), float)
+            down_extent = max(0.015, float(obj_pos[2] - b[0, 2]))
+        except Exception:
+            down_extent = 0.022
+        surface_z = max(float(getattr(self.env, "table_height", 1.0)), float(zone_pos[2]))
+        # Tall objects (e.g. bottles) seat gently ~6 mm above surface to avoid tipping;
+        # compact objects release ~14 mm above surface.
+        drop_margin = 0.006 if down_extent > 0.045 else 0.014
+        return surface_z + down_extent + drop_margin
+
     # -- Primitive 2: engage_contact ------------------------------------------
 
     def engage_contact(
@@ -207,30 +227,26 @@ class BodyExecutor:
         q_now = np.asarray(self.env.arm_qpos(arm), float)
         w = effort_weights(len(q_now))
 
-        # Generate geometrically natural approach yaws anchored to object orientation & arm side
-        if obj.endswith("_cube") or freedom.symmetric_faces == 4:
+        # Generate geometrically natural approach orientations from object PoseFreedom (no object-name heuristics)
+        if freedom.symmetric_faces == 4:
             obj_yaw = float(np.rad2deg(np.arctan2(obj_rot[1, 0], obj_rot[0, 0])))
             primary_yaws = [
                 (obj_yaw + d, 10.0)
                 for d in (0.0, 90.0, -90.0, 180.0, 15.0, -15.0, 30.0, -30.0, 45.0, -45.0, 60.0, -60.0)
             ]
-            steep_tiers = [
-                [(obj_yaw + d, tilt) for d in (0.0, 90.0, -90.0, 180.0, 45.0, -45.0)]
+            backup_yaws = [
+                (obj_yaw + d, tilt)
                 for tilt in (35.0, 55.0, 75.0)
+                for d in (0.0, 90.0, -90.0, 180.0, 45.0, -45.0)
             ]
-            candidate_tiers = [primary_yaws, *steep_tiers]
         else:
-            # Cylindrical / unknown object: try task-aligned yaw first, while always keeping
-            # neutral straight-ahead yaws (0, -15, +15) near the top for cluttered scenes.
             pref = float(preferred_yaw_deg) if preferred_yaw_deg is not None else 0.0
             ordered_yaws: list[float] = []
             for y in (pref, 0.0, -15.0, 15.0, pref - 15.0, pref + 15.0, -30.0, 30.0, -45.0, 45.0, -60.0, 60.0, 90.0, -90.0):
                 if all(abs(y - existing) > 4.0 for existing in ordered_yaws):
                     ordered_yaws.append(y)
-            candidate_tiers = [
-                [(y, 10.0) for y in ordered_yaws],
-                [(y, t) for t in (0.0, 20.0) for y in ordered_yaws[:8]],
-            ]
+            primary_yaws = [(y, 10.0) for y in ordered_yaws[:8]] + [(y, 0.0) for y in ordered_yaws[:4]]
+            backup_yaws = [(y, 10.0) for y in ordered_yaws[8:]] + [(y, 20.0) for y in ordered_yaws[:6]]
 
         objects_now = {name: self.env.object_pose(name) for name in self._object_names()}
         stationary = {name: pos.copy() for name, (pos, _) in objects_now.items()}
@@ -243,147 +259,96 @@ class BodyExecutor:
                     err.evidence = {"object": name, "displacement_m": disp, "phase": "engage_contact"}
                     raise err
 
+        half_xy = self._object_horizontal_radius(obj)
+        standoffs = (half_xy + 0.045, half_xy + 0.025)
+        pref_clr = safety.min_obstacle_clearance_m
+        hard_clr = min(pref_clr, COLLISION_FREE_MARGIN_M)
+        ik_margin = min(safety.joint_limit_margin_rad, 0.02)
+
         best_plan = None
-        standoffs = (0.055, 0.040) if obj.endswith("_cube") else (0.075, 0.060, 0.090)
-        # Try requested obstacle clearance first; in cluttered scenes (e.g. mixed cell with cubes beside
-        # the wine bottle), gracefully relax clearance while remaining strictly collision-free (>= 8 mm).
-        clearance_tiers: list[tuple[float, float]] = [(safety.min_obstacle_clearance_m, safety.joint_limit_margin_rad)]
-        for fallback_clr, fallback_jlm in ((0.020, 0.02), (0.012, 0.015), (0.008, 0.01)):
-            if fallback_clr < clearance_tiers[-1][0] - 1e-4:
-                clearance_tiers.append((fallback_clr, min(safety.joint_limit_margin_rad, fallback_jlm)))
 
-        # Cache IK solutions across clearance tiers so fallback passes are near-instant.
-        pinch_ik_cache: dict[tuple[float, float], tuple[np.ndarray, np.ndarray, np.ndarray, object | None]] = {}
-        standoff_ik_cache: dict[tuple[float, float, float], tuple[object | None, object | None]] = {}
+        def _search_candidates(candidates: list[tuple[float, float]], *, fast_only: bool, allow_two_stage: bool) -> None:
+            nonlocal best_plan
+            for yaw_deg, tilt_deg in candidates:
+                rot = _grasp_rotation_for_yaw(yaw_deg, tilt_deg=tilt_deg)
+                finger_dir = rot @ np.array([0.0, 0.0, -1.0])
+                pinch_pos = obj_pos - rot @ FINGERTIP_MIDPOINT[arm]
 
-        # Check starting posture clearance once so unreachable high-clearance tiers fail in <1 ms.
-        _, start_gap = path_is_clear_generic(
-            self.env, arm, [q_now, q_now], objects=objects_now, allowed_objects=set(), min_clearance_m=0.001
-        )
-        # Only try tiers achievable from q_now (or allow exiting a tight start at the lowest fallback tier).
-        active_tiers: list[tuple[float, float, bool]] = []
-        for req_clr, req_jlm in clearance_tiers:
-            if start_gap >= req_clr - 1e-4:
-                active_tiers.append((req_clr, req_jlm, False))
-        if not active_tiers:
-            active_tiers.append((min(safety.min_obstacle_clearance_m, 0.012), min(safety.joint_limit_margin_rad, 0.015), True))
-            active_tiers.append((0.008, min(safety.joint_limit_margin_rad, 0.01), True))
-        elif active_tiers[-1][0] > 0.0085:
-            active_tiers.append((0.008, min(safety.joint_limit_margin_rad, 0.01), True))
+                sol_pinch = solve_minimal_ik(
+                    self.env, self.controller, arm, pinch_pos, rot, q_now=q_now, free_z_rot=False,
+                    limit_margin=ik_margin,
+                )
+                if sol_pinch is None:
+                    continue
 
-        for req_clr, req_jlm, exit_start in active_tiers:
-            # First run a fast pass (~15 ms/yaw) across primary yaws + level-tilt backups before
-            # spending time on full 10-via/2-stage detours; keeps cluttered-scene planning < 0.5 s.
-            primary_fast = list(candidate_tiers[0][:8])
-            if len(candidate_tiers) > 1:
-                primary_fast.extend(candidate_tiers[1][:4])
-            tier_passes = [
-                (primary_fast, standoffs[:2], False, True),
-                (candidate_tiers[0][:4], standoffs[:1], True, False),
-                (candidate_tiers[0][8:], standoffs[:2], False, True),
-                *((yaws, standoffs[:2], False, True) for yaws in candidate_tiers[1:]),
-            ]
-            for yaws, pass_standoffs, use_two_stage, use_fast in tier_passes:
-                for yaw_deg, tilt_deg in yaws:
-                    pose_key = (yaw_deg, tilt_deg)
-                    cached_pinch = pinch_ik_cache.get(pose_key)
-                    if cached_pinch is not None and (cached_pinch[3] is not None or req_jlm >= safety.joint_limit_margin_rad - 1e-6):
-                        rot, finger_dir, pinch_pos, sol_pinch = cached_pinch
-                    else:
-                        rot = _grasp_rotation_for_yaw(yaw_deg, tilt_deg=tilt_deg)
-                        finger_dir = rot @ np.array([0.0, 0.0, -1.0])
-                        pinch_pos = obj_pos - rot @ FINGERTIP_MIDPOINT[arm]
-                        sol_pinch = solve_minimal_ik(
-                            self.env, self.controller, arm, pinch_pos, rot, q_now=q_now, free_z_rot=False,
-                            limit_margin=req_jlm,
-                        )
-                        pinch_ik_cache[pose_key] = (rot, finger_dir, pinch_pos, sol_pinch)
-                    if sol_pinch is None:
+                for standoff_m in standoffs:
+                    standoff_pos = pinch_pos - standoff_m * finger_dir
+                    sol_standoff = solve_minimal_ik(
+                        self.env, self.controller, arm, standoff_pos, rot, q_now=q_now, free_z_rot=False,
+                        limit_margin=ik_margin,
+                    )
+                    if sol_standoff is None:
+                        continue
+                    sol_pinch_near = solve_minimal_ik(
+                        self.env, self.controller, arm, pinch_pos, rot, q_now=sol_standoff.q, free_z_rot=False,
+                        limit_margin=ik_margin,
+                    )
+                    if sol_pinch_near is None:
                         continue
 
-                    for standoff_m in pass_standoffs:
-                        st_key = (yaw_deg, tilt_deg, standoff_m)
-                        cached_st = standoff_ik_cache.get(st_key)
-                        if cached_st is not None and (cached_st[1] is not None or req_jlm >= safety.joint_limit_margin_rad - 1e-6):
-                            sol_standoff, sol_pinch_near = cached_st
-                        else:
-                            standoff_pos = pinch_pos - standoff_m * finger_dir
-                            sol_standoff = solve_minimal_ik(
-                                self.env, self.controller, arm, standoff_pos, rot, q_now=q_now, free_z_rot=False,
-                                limit_margin=req_jlm,
-                            )
-                            sol_pinch_near = (
-                                solve_minimal_ik(
-                                    self.env, self.controller, arm, pinch_pos, rot, q_now=sol_standoff.q, free_z_rot=False,
-                                    limit_margin=req_jlm,
-                                )
-                                if sol_standoff is not None
-                                else None
-                            )
-                            standoff_ik_cache[st_key] = (sol_standoff, sol_pinch_near)
-                        if sol_standoff is None or sol_pinch_near is None:
-                            continue
+                    # 1) Final slide-in must be collision-free against all non-target obstacles
+                    slide_ok, slide_gap = path_is_clear_generic(
+                        self.env,
+                        arm,
+                        [sol_standoff.q, sol_pinch_near.q],
+                        objects=objects_now,
+                        allowed_objects={obj},
+                        min_clearance_m=hard_clr,
+                        target_clearance_m=safety.target_body_clearance_m,
+                    )
+                    if not slide_ok:
+                        continue
 
-                        # Fast pre-checks (<1 ms) before expensive multi-waypoint transit search:
-                        # 1) Standoff pose itself must clear ALL objects (including target)
-                        standoff_clear, _ = path_is_clear_generic(
-                            self.env,
-                            arm,
-                            [sol_standoff.q, sol_standoff.q],
-                            objects=objects_now,
-                            allowed_objects=set(),
-                            min_clearance_m=req_clr,
-                        )
-                        if not standoff_clear:
-                            continue
+                    # 2) Transit to standoff: prefers pref_clr, accepts best collision-free route (>= hard_clr)
+                    transit_route, transit_gap = plan_minimal_transit(
+                        self.env,
+                        self.controller,
+                        arm,
+                        sol_standoff.q,
+                        q_start=q_now,
+                        allowed_objects=set(),
+                        min_clearance_m=pref_clr,
+                        hard_clearance_m=hard_clr,
+                        allow_two_stage=allow_two_stage,
+                        fast_only=fast_only,
+                    )
+                    if transit_route is None:
+                        continue
 
-                        # 2) Final slide-in must clear non-target objects
-                        slide_clear, _ = path_is_clear_generic(
-                            self.env,
-                            arm,
-                            [sol_standoff.q, sol_pinch_near.q],
-                            objects=objects_now,
-                            allowed_objects={obj},
-                            min_clearance_m=req_clr,
-                            target_clearance_m=safety.target_body_clearance_m,
-                        )
-                        if not slide_clear:
-                            continue
-
-                        # 3) Standoff transit must clear ALL objects (including target)
-                        transit_route, gap = plan_minimal_transit(
-                            self.env,
-                            self.controller,
-                            arm,
-                            sol_standoff.q,
-                            q_start=q_now,
-                            allowed_objects=set(),
-                            min_clearance_m=req_clr,
-                            allow_clearance_exit=exit_start,
-                            allow_two_stage=use_two_stage,
-                            fast_only=use_fast,
-                        )
-                        if transit_route is None:
-                            continue
-
-                        total_effort = (
-                            sum(weighted_l1(b, a, w) for a, b in zip(transit_route, transit_route[1:]))
-                            + weighted_l1(sol_pinch_near.q, sol_standoff.q, w)
-                        )
-                        if best_plan is None or total_effort < best_plan[0]:
-                            best_plan = (total_effort, transit_route, sol_standoff.q, sol_pinch_near.q, rot, yaw_deg, tilt_deg)
-                        break
-                    if best_plan is not None and (best_plan[0] < 2.2 or (not obj.endswith("_cube") and best_plan[0] < 6.0)):
-                        break
-                if best_plan is not None:
+                    eff_gap = min(transit_gap, slide_gap)
+                    total_effort = (
+                        sum(weighted_l1(b, a, w) for a, b in zip(transit_route, transit_route[1:]))
+                        + weighted_l1(sol_pinch_near.q, sol_standoff.q, w)
+                    )
+                    # Prefer collision-free routes with larger clearance margin and smaller joint excursion
+                    score = total_effort - 60.0 * min(eff_gap, pref_clr)
+                    if best_plan is None or score < best_plan[0]:
+                        best_plan = (score, total_effort, eff_gap, transit_route, sol_standoff.q, sol_pinch_near.q, rot, yaw_deg, tilt_deg)
                     break
-            if best_plan is not None:
-                break
+
+                if best_plan is not None and best_plan[2] >= min(pref_clr, 0.018) and best_plan[1] < 3.5:
+                    return
+
+        _search_candidates(primary_yaws, fast_only=True, allow_two_stage=False)
+        if best_plan is None:
+            _search_candidates(primary_yaws[:6], fast_only=False, allow_two_stage=True)
+        if best_plan is None:
+            _search_candidates(backup_yaws, fast_only=True, allow_two_stage=False)
 
         if best_plan is None:
             raise SkillError("APPROACH_PATH_UNAVAILABLE", f"No collision-clear pinch route found for {arm} -> {obj}")
 
-        _, transit_route, q_standoff, q_pinch, grasp_rot, yaw_deg, tilt_deg = best_plan
+        _, _, _, transit_route, q_standoff, q_pinch, grasp_rot, yaw_deg, tilt_deg = best_plan
 
         # Step 1 & 2: empty-arm approach to standoff and gentle slide-in (skip SPH while bottle is untouched)
         with self._idle_fluid_guard():
@@ -587,7 +552,7 @@ class BodyExecutor:
                 if other != obj and np.linalg.norm(np.asarray(pos)[:2] - zone[:2]) < 0.075 and abs(pos[2] - zone[2]) < 0.06:
                     raise SkillError("TARGET_OCCUPIED", f"{other} occupies {target}")
 
-            release_z = RELEASE_HEIGHT if target.endswith("_zone") else float(zone[2] + 0.055)
+            release_z = self._table_release_z(obj, zone)
             requested = np.array([zone[0], zone[1], release_z], dtype=float)
 
             # Sample inside target region; NO _align_for_placement wrist flip!
@@ -706,21 +671,26 @@ class BodyExecutor:
                 break
 
         if not used_vertical_descent:
-            # Single continuous curve: add a high mid-point only if direct spline drops close to obstacles
-            route = [q_now, sol_dest.q]
-            clear_direct, _ = path_is_clear_generic(
-                self.env, arm, route, objects=carry_objects, min_clearance_m=safety.min_obstacle_clearance_m,
-                allow_clearance_exit=True
+            # Plan a collision-free carry route around remaining table objects (preferring comfort clearance)
+            route, _ = plan_minimal_transit(
+                self.env,
+                self.controller,
+                arm,
+                sol_dest.q,
+                q_start=q_now,
+                objects=carry_objects,
+                min_clearance_m=safety.min_obstacle_clearance_m,
+                allow_clearance_exit=True,
             )
-            if not clear_direct:
+            if route is None:
+                # Fallback: gentle vertical arc over midpoint when direct/standard detours couldn't clear
                 mid_pos = 0.5 * (obj_pos + desired_obj)
-                mid_pos[2] = max(obj_pos[2], desired_obj[2]) + 0.055
+                mid_pos[2] = max(obj_pos[2], desired_obj[2]) + 0.065
                 sol_mid = solve_minimal_ik(
                     self.env, self.controller, arm, mid_pos, target_base_rot, q_now=0.5 * (q_now + sol_dest.q),
                     free_z_rot=constraint.freedom.free_z_rot, pos_offset_in_rot=grasp_offset, obj_center=mid_pos
                 )
-                if sol_mid is not None:
-                    route = [q_now, sol_mid.q, sol_dest.q]
+                route = [q_now, sol_mid.q, sol_dest.q] if sol_mid is not None else [q_now, sol_dest.q]
 
             self._move_joint_route(
                 arm,
@@ -1594,19 +1564,43 @@ class BodyExecutor:
             self.env.step(max(1, round(0.05 / self.env.timestep)))
         q_now = np.asarray(self.env.arm_qpos(arm), float)
         ee_now, rot_now = self.env.ee_pose(arm)
-        retreat_target = ee_now + rot_now[:, 2] * retreat_dist_m + np.array([0.0, 0.0, 0.035])
-        sol_ret = solve_minimal_ik(
-            self.env, self.controller, arm, retreat_target, rot_now, q_now=q_now, free_z_rot=False
-        )
-        if sol_ret is None:
+        retreat_candidates = [
+            ee_now + rot_now[:, 2] * retreat_dist_m + np.array([0.0, 0.0, 0.035]),
+            ee_now + np.array([0.0, 0.0, max(0.06, retreat_dist_m)]),
+            ee_now + rot_now[:, 2] * (0.65 * retreat_dist_m) + np.array([0.0, 0.0, 0.055]),
+        ]
+        other_objects = {name: self.env.object_pose(name) for name in self._object_names() if name != obj}
+        chosen_ret = None
+        fallback_ret = None
+        for rt in retreat_candidates:
             sol_ret = solve_minimal_ik(
-                self.env, self.controller, arm, retreat_target, rot_now, q_now=q_now, free_z_rot=True
+                self.env, self.controller, arm, rt, rot_now, q_now=q_now, free_z_rot=False
             )
-        if sol_ret is not None:
-            self._move_joint_route(
+            if sol_ret is None:
+                sol_ret = solve_minimal_ik(
+                    self.env, self.controller, arm, rt, rot_now, q_now=q_now, free_z_rot=True
+                )
+            if sol_ret is None:
+                continue
+            if fallback_ret is None:
+                fallback_ret = sol_ret.q
+            ok_ret, _ = path_is_clear_generic(
+                self.env,
                 arm,
                 [q_now, sol_ret.q],
-                duration=max(0.28, _route_duration([q_now, sol_ret.q])),
+                objects=other_objects,
+                min_clearance_m=COLLISION_FREE_MARGIN_M,
+                allow_clearance_exit=True,
+            )
+            if ok_ret:
+                chosen_ret = sol_ret.q
+                break
+        q_ret = chosen_ret if chosen_ret is not None else fallback_ret
+        if q_ret is not None:
+            self._move_joint_route(
+                arm,
+                [q_now, q_ret],
+                duration=max(0.28, _route_duration([q_now, q_ret])),
                 phase="release_retreat",
             )
         if obj and self.env.object_contacts(obj, arm):
@@ -1824,7 +1818,7 @@ class BodyExecutor:
                 dest_pos = np.asarray(self.env.zone_position(target), float)
             except Exception:
                 dest_pos = np.asarray(self.env.object_pose(target)[0], float)
-            direct_target = np.array([dest_pos[0], dest_pos[1], RELEASE_HEIGHT])
+            direct_target = np.array([dest_pos[0], dest_pos[1], self._table_release_z(obj, dest_pos)])
             direct_kwargs = {}
 
         direct_ok = False
@@ -1941,7 +1935,20 @@ class BodyExecutor:
             raise SkillError("IK_FAILURE", f"Relative move {direction} {dist_m*100:.1f} cm unreachable for {arm}")
         on_sample = (lambda: self._require_hold(arm, held)) if held else None
         if held:
-            self._move_joint_route(arm, [q_now, sol.q], phase=f"move_{direction}", on_sample=on_sample)
+            carry_objects = {name: self.env.object_pose(name) for name in self._object_names() if name != held}
+            route, _ = plan_minimal_transit(
+                self.env,
+                self.controller,
+                arm,
+                sol.q,
+                q_start=q_now,
+                objects=carry_objects,
+                min_clearance_m=goal.safety.min_obstacle_clearance_m,
+                allow_clearance_exit=True,
+            )
+            if route is None:
+                raise SkillError("COLLISION_PATH", f"No collision-free relative move {direction} for {arm}")
+            self._move_joint_route(arm, route, phase=f"move_{direction}", on_sample=on_sample)
         else:
             with self._idle_fluid_guard():
                 self.transit(arm, sol.q, allowed_objects=set(), safety=goal.safety, phase=f"move_{direction}")
@@ -1965,27 +1972,34 @@ class BodyExecutor:
             raise SkillError("HAND_OCCUPIED", f"{arm} hand must be empty before approach")
         obj_pos, _ = self.env.object_pose(obj)
         q_now = np.asarray(self.env.arm_qpos(arm), float)
+        standoff_m = self._object_horizontal_radius(obj) + 0.045
         best = None
-        for req_clr in (goal.safety.min_obstacle_clearance_m, 0.015, 0.008):
-            for yaw_deg in (0.0, -15.0, 15.0, -30.0, 30.0, -45.0, 45.0):
-                rot = _grasp_rotation_for_yaw(yaw_deg, tilt_deg=10.0)
-                finger_dir = rot @ np.array([0.0, 0.0, -1.0])
-                standoff_pos = (obj_pos - rot @ FINGERTIP_MIDPOINT[arm]) - 0.075 * finger_dir
-                sol = solve_minimal_ik(
-                    self.env, self.controller, arm, standoff_pos, rot, q_now=q_now, free_z_rot=False,
-                    limit_margin=min(goal.safety.joint_limit_margin_rad, 0.02),
-                )
-                if sol is None:
-                    continue
-                route, gap = plan_minimal_transit(
-                    self.env, self.controller, arm, sol.q, q_start=q_now, allowed_objects=set(),
-                    min_clearance_m=req_clr, allow_clearance_exit=True,
-                )
-                if route is not None:
+        for yaw_deg in (0.0, -15.0, 15.0, -30.0, 30.0, -45.0, 45.0):
+            rot = _grasp_rotation_for_yaw(yaw_deg, tilt_deg=10.0)
+            finger_dir = rot @ np.array([0.0, 0.0, -1.0])
+            standoff_pos = (obj_pos - rot @ FINGERTIP_MIDPOINT[arm]) - standoff_m * finger_dir
+            sol = solve_minimal_ik(
+                self.env, self.controller, arm, standoff_pos, rot, q_now=q_now, free_z_rot=False,
+                limit_margin=min(goal.safety.joint_limit_margin_rad, 0.02),
+            )
+            if sol is None:
+                continue
+            route, gap = plan_minimal_transit(
+                self.env,
+                self.controller,
+                arm,
+                sol.q,
+                q_start=q_now,
+                allowed_objects=set(),
+                min_clearance_m=goal.safety.min_obstacle_clearance_m,
+                allow_clearance_exit=True,
+                fast_only=True,
+            )
+            if route is not None:
+                if best is None or gap > best[1]:
                     best = (route, gap)
+                if gap >= min(goal.safety.min_obstacle_clearance_m, 0.018):
                     break
-            if best is not None:
-                break
         if best is None:
             raise SkillError("APPROACH_PATH_UNAVAILABLE", f"No collision-clear approach route for {arm} -> {obj}")
         with self._idle_fluid_guard():

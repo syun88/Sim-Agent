@@ -466,6 +466,9 @@ def path_is_clear_generic(
     return True, (float(mj_gap) if np.isfinite(mj_gap) else min_clearance_m)
 
 
+COLLISION_FREE_MARGIN_M = 0.005
+
+
 def plan_minimal_transit(
     env,
     controller,
@@ -476,93 +479,104 @@ def plan_minimal_transit(
     objects: dict[str, tuple[np.ndarray, np.ndarray]] | None = None,
     allowed_objects: set[str] | None = None,
     min_clearance_m: float = 0.020,
+    hard_clearance_m: float | None = None,
     target_clearance_m: float = 0.003,
     allow_clearance_exit: bool = False,
     allow_two_stage: bool = True,
     fast_only: bool = False,
 ) -> tuple[list[np.ndarray] | None, float]:
-    """Plan the shortest-excursion collision-clear joint route from q_start to q_goal.
+    """Plan the shortest-excursion collision-free joint route from q_start to q_goal.
 
-    Tries direct 2-point spline first; only adds a minimal clearance arc if blocked.
+    Treats ``hard_clearance_m`` (default 5 mm) as the strict collision-avoidance floor and
+    ``min_clearance_m`` as the preferred comfort margin: returns immediately on the first route
+    meeting the comfort margin, otherwise returns the highest-clearance collision-free route found.
     """
     q0 = np.asarray(env.arm_qpos(arm) if q_start is None else q_start, float)
     qg = np.asarray(q_goal, float)
     if np.max(np.abs(qg - q0)) < 1e-4:
         return [q0, qg], float("inf")
 
-    clear, gap = path_is_clear_generic(
-        env,
-        arm,
-        [q0, qg],
-        objects=objects,
-        allowed_objects=allowed_objects,
-        min_clearance_m=min_clearance_m,
-        target_clearance_m=target_clearance_m,
-        allow_clearance_exit=allow_clearance_exit,
-    )
-    if clear:
-        return [q0, qg], gap
+    pref_clr = float(min_clearance_m)
+    hard_clr = float(min(pref_clr, COLLISION_FREE_MARGIN_M) if hard_clearance_m is None else hard_clearance_m)
 
-    # Fast impossibility check: if either fixed endpoint already fails the requested
-    # clearance, no intermediate waypoint can ever make [q0, ..., qg] pass.
-    goal_clear, goal_gap = path_is_clear_generic(
+    # Fast impossibility check on endpoints against the hard collision floor.
+    goal_ok, goal_gap = path_is_clear_generic(
         env,
         arm,
         [qg, qg],
         objects=objects,
         allowed_objects=allowed_objects,
-        min_clearance_m=min_clearance_m,
+        min_clearance_m=hard_clr,
         target_clearance_m=target_clearance_m,
         allow_clearance_exit=False,
     )
-    if not goal_clear:
+    if not goal_ok:
         return None, goal_gap
+
+    start_ok, start_gap = path_is_clear_generic(
+        env,
+        arm,
+        [q0, q0],
+        objects=objects,
+        allowed_objects=allowed_objects,
+        min_clearance_m=hard_clr,
+        target_clearance_m=target_clearance_m,
+        allow_clearance_exit=False,
+    )
+    if not allow_clearance_exit and not start_ok:
+        return None, start_gap
+
+    # Cap early-exit comfort target to what the endpoints can physically achieve.
+    effective_pref = min(pref_clr, goal_gap - 1e-4)
     if not allow_clearance_exit:
-        start_clear, start_gap = path_is_clear_generic(
+        effective_pref = min(effective_pref, start_gap - 1e-4)
+    effective_pref = max(hard_clr, effective_pref)
+
+    best_safe: tuple[list[np.ndarray], float] | None = None
+
+    def _eval_route(route: list[np.ndarray]) -> tuple[list[np.ndarray], float] | None:
+        nonlocal best_safe
+        ok, g = path_is_clear_generic(
             env,
             arm,
-            [q0, q0],
+            route,
             objects=objects,
             allowed_objects=allowed_objects,
-            min_clearance_m=min_clearance_m,
+            min_clearance_m=hard_clr,
             target_clearance_m=target_clearance_m,
-            allow_clearance_exit=False,
+            allow_clearance_exit=allow_clearance_exit,
         )
-        if not start_clear:
-            return None, start_gap
+        if not ok:
+            return None
+        if g >= effective_pref:
+            return route, g
+        if best_safe is None or g > best_safe[1]:
+            best_safe = (route, g)
+        return None
+
+    direct_hit = _eval_route([q0, qg])
+    if direct_hit is not None:
+        return direct_hit
 
     try:
         kin = env.arm_kinematics(arm)
     except Exception:
-        return [q0, qg], min_clearance_m
+        return best_safe if best_safe is not None else ([q0, qg], pref_clr)
 
     p0, r0 = _pose_of(kin, q0)
     pg, rg = _pose_of(kin, qg)
     mid_xy = 0.5 * (p0 + pg)
     side_sign = 1.0 if arm == "left" else -1.0
 
-    # Test zero-IK home-blended mid-postures first (< 2 ms) before expensive IK via-point searches
+    # 1) Zero-IK home-blended mid-postures (< 2 ms) before IK via-point searches
     home_q = np.asarray(env.home_arm_qpos(arm), float)
     for blend in (0.45, 0.75, 1.0):
         q_mid = (1.0 - blend) * q0 + blend * home_q
-        route = [q0, q_mid, qg]
-        clear_blend, gap_blend = path_is_clear_generic(
-            env,
-            arm,
-            route,
-            objects=objects,
-            allowed_objects=allowed_objects,
-            min_clearance_m=min_clearance_m,
-            target_clearance_m=target_clearance_m,
-            allow_clearance_exit=allow_clearance_exit,
-        )
-        if clear_blend:
-            return route, gap_blend
+        hit = _eval_route([q0, q_mid, qg])
+        if hit is not None:
+            return hit
 
-    # Try escalating minimal clearance arcs:
-    # (a) L-corner back-off behind obstacle before lateral sweep (clears tall necks like wine_bottle cleanly)
-    # (b) vertical lift arcs over low obstacles
-    # (c) combined lateral + vertical pull-backs
+    # 2) Escalating minimal clearance arcs (L-corner, vertical lifts, lateral pull-backs)
     via_candidates = [
         ("l_corner_x_first", np.array([pg[0] + 0.01, p0[1], max(p0[2], pg[2]) + 0.02]), rg),
         ("l_corner_y_first", np.array([p0[0], pg[1], max(p0[2], pg[2]) + 0.04]), rg),
@@ -593,24 +607,14 @@ def plan_minimal_transit(
             )
         if q_mid_sol is None:
             continue
-        route = [q0, q_mid_sol.q, qg]
-        clear_arc, gap_arc = path_is_clear_generic(
-            env,
-            arm,
-            route,
-            objects=objects,
-            allowed_objects=allowed_objects,
-            min_clearance_m=min_clearance_m,
-            target_clearance_m=target_clearance_m,
-            allow_clearance_exit=allow_clearance_exit,
-        )
-        if clear_arc:
-            return route, gap_arc
+        hit = _eval_route([q0, q_mid_sol.q, qg])
+        if hit is not None:
+            return hit
 
     if fast_only or not allow_two_stage:
-        return None, gap
+        return best_safe if best_safe is not None else (None, goal_gap)
 
-    # 2-stage transit ([q0, q_escape, q_above_goal, qg]) when a tall obstacle sits near start or goal
+    # 3) 2-stage transit ([q0, q_escape, q_above_goal, qg]) when a tall obstacle sits near start or goal
     bmap = _object_bounds_map(env, exclude=allowed_objects)
     if objects is not None:
         bmap = {k: v for k, v in bmap.items() if k in objects}
@@ -643,14 +647,13 @@ def plan_minimal_transit(
                 yaw_candidates_deg=(0.0, 30.0, -30.0, 60.0, -60.0),
             )
         if sa is not None:
-            # Prune any q_above whose final descent [q_above, qg] already fails clearance
             desc_ok, _ = path_is_clear_generic(
                 env,
                 arm,
                 [sa.q, qg],
                 objects=objects,
                 allowed_objects=allowed_objects,
-                min_clearance_m=min_clearance_m,
+                min_clearance_m=hard_clr,
                 target_clearance_m=target_clearance_m,
                 allow_clearance_exit=False,
             )
@@ -674,21 +677,11 @@ def plan_minimal_transit(
             if se is None:
                 continue
             for q_above in above_sols:
-                route = [q0, se.q, q_above, qg]
-                clear_2stage, gap_2stage = path_is_clear_generic(
-                    env,
-                    arm,
-                    route,
-                    objects=objects,
-                    allowed_objects=allowed_objects,
-                    min_clearance_m=min_clearance_m,
-                    target_clearance_m=target_clearance_m,
-                    allow_clearance_exit=allow_clearance_exit,
-                )
-                if clear_2stage:
-                    return route, gap_2stage
+                hit = _eval_route([q0, se.q, q_above, qg])
+                if hit is not None:
+                    return hit
 
-    return None, gap
+    return best_safe if best_safe is not None else (None, goal_gap)
 
 
 @dataclass

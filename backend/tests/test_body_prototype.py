@@ -552,12 +552,22 @@ def test_universal_brain_body_modifiers_and_ops_work_across_all_actions():
     assert records[2]["achieved_displacement_m"] == pytest.approx(0.08, abs=0.015)
     assert env.pinch_established("red_cube", "left") is True
 
-    # 3) Cluttered mixed-scene wine_bottle grasp succeeds even with careful=True (30 mm requested clearance)
+    # 3) Cluttered mixed-scene wine_bottle grasp, careful move_relative, and tall-object table release height
     mixed_env = _KinematicMockEnv(scene_profile="wine")
     mixed_env._objects["red_cube"] = (np.array([0.44, 0.15, 1.032]), np.eye(3))
     mixed_env._objects["blue_cube"] = (np.array([0.50, -0.22, 1.032]), np.eye(3))
     mixed_ctrl = _StubController(mixed_env)
     mixed_body = BodyExecutor(mixed_env, mixed_ctrl)
+    # 3a) Table release height adapts to object geometry (tall bottle does not slam into table)
+    assert mixed_body._table_release_z("wine_bottle", np.array([0.50, 0.0, 1.008])) == pytest.approx(1.099, abs=0.008)
+    assert mixed_body._table_release_z("red_cube", np.array([0.46, 0.22, 1.002])) == pytest.approx(1.040, abs=0.008)
+    # 3b) Careful move_relative up from tight home (23.8 mm above red_cube) succeeds cleanly
+    rec_up = mixed_body.run_goals([
+        BodyGoal(kind="move_relative", arm="left", direction="up", distance_cm=8.0, speed="slow", careful=True)
+    ])[0]
+    assert rec_up["achieved_displacement_m"] == pytest.approx(0.08, abs=0.015)
+    # 3c) Reset and verify wine_bottle grasp succeeds even with careful=True (30 mm preferred clearance)
+    mixed_env.set_arm("left", mixed_env.home_arm_qpos("left"))
     engaged = mixed_body.engage_contact(
         "left",
         "wine_bottle",
@@ -567,6 +577,20 @@ def test_universal_brain_body_modifiers_and_ops_work_across_all_actions():
     )
     assert mixed_env.pinch_established("wine_bottle", "left") is True
     assert engaged["object_rose_m"] > 0.015
+
+    # 3d) Absent XML props (e.g. red_cube in wine-only scene or held cube) must never cause phantom collisions
+    wine_only = _KinematicMockEnv(scene_profile="wine")
+    wine_ctrl = _StubController(wine_only)
+    _, rot_wine_home = wine_only.ee_pose("left")
+    sol_cube_spot = solve_minimal_ik(
+        wine_only, wine_ctrl, "left", np.array([0.44, 0.15, 1.14]), rot_wine_home, q_now=wine_only.home_arm_qpos("left")
+    )
+    assert sol_cube_spot is not None
+    clear_no_ghost, _ = path_is_clear_generic(
+        wine_only, "left", [wine_only.home_arm_qpos("left"), sol_cube_spot.q],
+        objects={"blue_cube": (np.array([0.50, -0.22, 1.032]), np.eye(3))}, min_clearance_m=0.015,
+    )
+    assert clear_no_ghost is True
 
 
 def test_brain_collapses_pick_handover_place_with_free_z_rot():

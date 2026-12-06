@@ -142,6 +142,12 @@ class OfficialArmKinematics:
         data.qpos[:] = self._data.qpos
         static = _model_static_info(mj, model)
         free_qpos = static['free_qpos']
+        # Park XML free-joint props absent from `objects` (e.g. non-existent scene props or
+        # currently held objects) far outside the workspace so mj_collision() never hits ghosts.
+        for park_idx, (name, address) in enumerate(free_qpos.items()):
+            if name not in objects:
+                data.qpos[address:address + 3] = (10.0 + park_idx, 10.0, 10.0)
+                data.qpos[address + 3:address + 7] = (1.0, 0.0, 0.0, 0.0)
         placed = 0
         for name, (position, rotation) in objects.items():
             address = free_qpos.get(name)
